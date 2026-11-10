@@ -19,6 +19,7 @@ public final class DataDownloadActivity extends Activity implements DataUpdates.
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        android.util.Log.i("DataDownloadActivity", "onCreate started! ready=" + DataUpdates.ready(this));
         if (DataUpdates.ready(this)) {
             openGame(true);
             return;
@@ -66,14 +67,24 @@ public final class DataDownloadActivity extends Activity implements DataUpdates.
     }
 
     private void openGame(boolean checkForUpdates) {
+        android.util.Log.i("DataDownloadActivity", "openGame entered! checkForUpdates=" + checkForUpdates);
         try {
+            android.util.Log.i("DataDownloadActivity", "attaching GameAssets...");
             GameAssets.attach(getApplicationContext());
+            android.util.Log.i("DataDownloadActivity", "GameAssets attached!");
         } catch (IllegalStateException error) {
             android.util.Log.e("ExviusUpdates", "Could not open downloaded client assets", error);
             repairAssets = true;
             showDownloadPage();
             failed("The game assets could not be opened. Connect to the internet and tap Retry to repair them.");
             return;
+        }
+        try {
+            android.util.Log.i("DataDownloadActivity", "calling ensureGame...");
+            LocalGameBridge.ensureGame();
+            android.util.Log.i("DataDownloadActivity", "ensureGame finished!");
+        } catch (Throwable t) {
+            android.util.Log.w("ExviusOffline", "Pre-initializing LocalGame", t);
         }
         if (checkForUpdates) DataUpdates.checkInBackground(this);
         Intent game = new Intent();

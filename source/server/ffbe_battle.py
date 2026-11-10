@@ -1342,6 +1342,92 @@ def grant_trial_initial_clear_reward(player, mid) -> dict | None:
     return reward
 
 
+FIRST_CLEAR_FIELD = '1x4bG2J8'            # F_MISSION_MST first-clear reward (`kind:id:count:rate`, comma list)
+FIRST_CLEAR_BACKPAY_SKIP = frozenset((50,))   # back-pay never pays Lapis; a LIVE first clear pays every kind
+
+
+def grant_first_clear_reward(player, mid, backpay=False) -> list | None:
+    """Pay a mission's own first-clear reward (`F_MISSION_MST.1x4bG2J8`) ONCE.
+
+    A live first clear pays every kind the player state can credit. `backpay=True` (the boot pass for
+    missions cleared earlier) skips `FIRST_CLEAR_BACKPAY_SKIP`, i.e. Lapis. Returns the rows actually
+    granted (possibly empty), or None when there is nothing to do: no such field on the mission, the
+    mission is already claimed, or the player state refuses writes.
+
+    The ledger is `exvius_repeat.mission_clear_claims[mid]`, the SAME one `grant_trial_initial_clear_reward`
+    uses, so the hardcoded Chamber table and this general path can never both pay one mission. Rows that are
+    not paid (skipped by policy, or no master data for the id) are recorded as `withheld` and printed, so a
+    skipped reward is visible; `settle_withheld_first_clear` pays them later if the policy allows. The claim
+    is written even when everything was withheld: one evaluation per mission.
+    """
+    mid = str(mid or '')
+    raw = (mission_row(mid) or {}).get(FIRST_CLEAR_FIELD) if mid else None
+    if not raw or player.mode == 'frozen':
+        return None
+    claims = player.data.setdefault('exvius_repeat', {}).setdefault('mission_clear_claims', {})
+    if mid in claims:
+        return None
+    from exvius_repeat import parse_rewards
+    gear, withheld = [], []
+    for entry in str(raw).split(','):
+        entry = entry.strip()
+        if not entry:
+            continue
+        try:
+            rows = parse_rewards(entry)
+        except ValueError:
+            withheld.append(entry)
+            continue
+        for row in rows:
+            if row['kind'] not in (FIRST_CLEAR_BACKPAY_SKIP if backpay else ()) and player._can_credit(row):
+                gear.append(row)
+            else:
+                withheld.append(entry)
+    granted = player._grant_items(gear) if gear else []
+    if len(granted) != len(gear):
+        raise RuntimeError('first-clear reward for mission %s was only partly granted' % mid)
+    claims[mid] = {'source': FIRST_CLEAR_FIELD, 'paid': [f"{r['kind']}:{r['id']}:{r['count']}" for r in granted],
+                   'withheld': withheld}
+    player.dirty = True
+    print(f"first-clear: mission {mid} paid {claims[mid]['paid'] or 'nothing'}"
+          + (f", withheld {withheld}" if withheld else ''), flush=True)
+    return granted
+
+
+def settle_withheld_first_clear(player, mid) -> list:
+    """Pay entries an EARLIER version of this payout withheld (it paid gear only), now that the policy
+    allows them. Lapis stays withheld (back-pay policy). Only touches a claim this payout wrote."""
+    mid = str(mid or '')
+    claim = player.data.get('exvius_repeat', {}).get('mission_clear_claims', {}).get(mid)
+    if not isinstance(claim, dict) or claim.get('source') != FIRST_CLEAR_FIELD or not claim.get('withheld'):
+        return []
+    from exvius_repeat import parse_rewards
+    still, rows = [], []
+    for entry in claim['withheld']:
+        try:
+            parsed = parse_rewards(entry)
+        except ValueError:
+            still.append(entry)
+            continue
+        for row in parsed:
+            if row['kind'] not in FIRST_CLEAR_BACKPAY_SKIP and player._can_credit(row):
+                rows.append((entry, row))
+            else:
+                still.append(entry)
+    if not rows:
+        return []
+    granted = player._grant_items([row for _, row in rows])
+    if len(granted) != len(rows):
+        raise RuntimeError('withheld first-clear reward for mission %s was only partly granted' % mid)
+    claim['paid'] = list(claim.get('paid') or []) + [f"{r['kind']}:{r['id']}:{r['count']}" for r in granted]
+    claim['withheld'] = still
+    player.dirty = True
+    settled = ['%s:%s:%s' % (r['kind'], r['id'], r['count']) for r in granted]
+    print('first-clear: mission %s settled earlier-withheld %s%s' % (
+        mid, settled, (', still withheld %s' % still) if still else ''), flush=True)
+    return granted
+
+
 def grant_cleared_mission(spec, mid: str | None, plaintext: str | None = None):
     """Record that `mid` was cleared (and grant its own switch) -- MISSION-END reply only.
 
@@ -1384,7 +1470,19 @@ def grant_cleared_mission(spec, mid: str | None, plaintext: str | None = None):
             score_quest_action('46')
             State.state_dirty = True
             print(f"    beast: mission {mid} cleared -> awakened esper {awakening} to R{next_rarity}", flush=True)
-    grant_trial_initial_clear_reward(State.player, mid)
+    first_clear = grant_first_clear_reward(State.player, mid)
+    if first_clear is None:
+        # No first-clear field to read (or already claimed): the hardcoded Chamber table stays as a
+        # fallback, and its own claim check keeps it from paying a mission twice.
+        trial = grant_trial_initial_clear_reward(State.player, mid)
+        first_clear = [trial] if trial else []
+    if first_clear:
+        State.state_dirty = True
+        # A grant the reply never mentions is saved server-side but invisible to the client until its next
+        # full sync. `B71MekS8` is the trigger that makes `apply_to_reply` project the inventory groups.
+        # Copy first: `spec` may be the shared loaded payload.
+        spec = dict(spec)
+        spec.setdefault('B71MekS8', [])
     had = set(State.player.switches.get(SWITCH_TYPE_MISSION, set()))
     sw = State.player.clear_mission(mid)
     if sw is None:
@@ -1553,15 +1651,27 @@ def reconcile_unpaid_challenge_rewards(player) -> list:
 
     granted_total = []
 
-    # Retroactively reconcile authentic Chamber of the Fallen trial initial clear rewards
+    # Back-pay first-clear gear for every mission already cleared (general path; claim ledger shared with
+    # the trial table below, so nothing pays twice). One bad row must not stop the rest.
     cleared_missions = set(str(m) for m in player.data.get('progress', {}).get('cleared_missions', []))
+    for fc_mid in sorted(cleared_missions):
+        try:
+            paid_rows = (grant_first_clear_reward(player, fc_mid, backpay=True) or []) \
+                + settle_withheld_first_clear(player, fc_mid)
+        except Exception as exc:  # noqa: BLE001
+            print(f"reconcile: first-clear for mission {fc_mid} failed: {exc!r}", flush=True)
+            continue
+        if paid_rows:
+            granted_total.extend(paid_rows)
+
+    # Retroactively reconcile authentic Chamber of the Fallen trial initial clear rewards
     for t_mid in TRIAL_INITIAL_CLEAR_REWARDS:
         if t_mid in cleared_missions:
             granted = grant_trial_initial_clear_reward(player, t_mid)
             if granted:
                 granted_total.append(granted)
 
-    cleared_map = getattr(player, 'cleared_challenges', {}) or player.data.get('progress', {}).get('cleared_challenges', {})
+    cleared_map =getattr(player, 'cleared_challenges', {}) or player.data.get('progress', {}).get('cleared_challenges', {})
     try:
         paid_map = getattr(player, 'paid_challenges', {}) or player.data.get('progress', {}).get('paid_challenges', {})
     except Exception:

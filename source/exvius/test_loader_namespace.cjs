@@ -33,12 +33,19 @@ function start(resolution = 'linker') {
   };
   const context = {
     console,
+    setInterval,
+    clearInterval,
+    setTimeout,
+    clearTimeout,
     send() {},
     rpc: {exports: {}},
     Memory: {allocUtf8String: value => new Ptr(value)},
     Module: {
-      getGlobalExportByName: name => new Ptr(name),
-      findGlobalExportByName: name => resolution !== 'missing' || !name.startsWith('__loader_')
+      getGlobalExportByName: name => {
+        if (resolution === 'missing' && name.startsWith('__loader_')) throw new Error('Symbol not found');
+        return new Ptr(name);
+      },
+      findExportByName: (mod, name) => resolution !== 'missing' || !name.startsWith('__loader_')
         ? new Ptr(name)
         : null,
     },
@@ -142,8 +149,14 @@ test('Missing inner exports fall back safely to public exports on emulators/tran
     2,
   );
   assert(missing.logs.includes('STARTUP_LOADER_FALLBACK_PUBLIC'));
+  assert(missing.logs.includes('STARTUP_EMULATOR_BRIDGE_ATTACHED'));
   assert(missing.hooks.has('dlopen'));
   assert(missing.hooks.has('android_dlopen_ext'));
+  assert(missing.hooks.has('pthread_create'));
+  assert(missing.hooks.has('gettimeofday'));
+  assert(missing.hooks.has('clock_gettime'));
+  assert(missing.hooks.has('dlsym'));
+  assert(missing.hooks.has('__android_log_print'));
 });
 
 test('Both successful hook installations have a device-verifiable marker', () => {

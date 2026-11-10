@@ -37,12 +37,42 @@ rpc.exports = {
     // 1 = the normal build (original game timing); 10 only in builds labelled TEST.
     const scale = parameters.testSpeed;
     if (scale !== 10 && scale !== 1) throw new Error('The APK requires an explicit 1x or 10x speed.');
-    logger = new NativeFunction(Module.getGlobalExportByName('__android_log_write'), 'int', ['int', 'pointer', 'pointer']);
+    const globalExport = (name, moduleName) => {
+      if (moduleName) {
+        try {
+          const mod = Process.findModuleByName(moduleName);
+          if (mod) {
+            const exp = mod.findExportByName(name);
+            if (exp) return exp;
+          }
+        } catch (e) {}
+        try {
+          const exp = Module.findExportByName(moduleName, name);
+          if (exp) return exp;
+        } catch (e) {}
+      }
+      try {
+        const exp = Module.findExportByName(null, name);
+        if (exp) return exp;
+      } catch (e) {}
+      try {
+        return Module.getGlobalExportByName(name);
+      } catch (e) {
+        return null;
+      }
+    };
+    const logWrite = globalExport('__android_log_write', 'liblog.so');
+    if (logWrite) {
+      try {
+        logger = new NativeFunction(logWrite, 'int', ['int', 'pointer', 'pointer']);
+      } catch (e) {}
+    }
     send({exviusTrace: 'LOGGER_READY'});
     const networkAudit = { sockets: 0, dns: 0 };
-    const socketAddress = Module.getGlobalExportByName('socket');
+    const socketAddress = globalExport('socket', 'libc.so');
     send({exviusTrace: 'SOCKET_RESOLVED', address: socketAddress ? socketAddress.toString() : null});
-    retained.push(Interceptor.attach(socketAddress, {
+    if (socketAddress) {
+      retained.push(Interceptor.attach(socketAddress, {
       onEnter(args) {
         const family = args[0].toInt32();
         if (family !== 2 && family !== 10) return;
@@ -60,10 +90,11 @@ rpc.exports = {
         if (networkAudit.sockets <= 16)
           note('OFFLINE_NETWORK_SOCKET_ATTEMPT caller=' + DebugSymbol.fromAddress(this.returnAddress));
       }
-    }));
+      }));
+    }
     send({exviusTrace: 'SOCKET_HOOK_READY'});
     for (const symbol of ['getaddrinfo', 'gethostbyname']) {
-      const address = Module.getGlobalExportByName(symbol);
+      const address = globalExport(symbol, 'libc.so');
       if (!address) continue;
       retained.push(Interceptor.attach(address, {
         onEnter(args) {
@@ -77,12 +108,94 @@ rpc.exports = {
       }));
     }
     send({exviusTrace: 'DNS_HOOKS_READY'});
+    const pthreadExitPtr = globalExport('pthread_exit', 'libc.so');
+    const pthreadExitFunc = pthreadExitPtr ? new NativeFunction(pthreadExitPtr, 'void', ['pointer']) : null;
+    for (const name of ['exit', '_exit', '_Exit']) {
+      const address = globalExport(name, 'libc.so');
+      if (address) {
+        try {
+          retained.push(Interceptor.attach(address, {
+            onEnter(args) {
+              const code = args[0].toInt32();
+              const tid = Process.getCurrentThreadId();
+              note('INTERCEPTED_' + name.toUpperCase() + ' code=' + code + ' tid=' + tid + ' pid=' + Process.id);
+            }
+          }));
+          note('ATTACHED_' + name.toUpperCase() + '_READY');
+        } catch (e) {
+          note('ATTACH_ERR_' + name + ' ' + e);
+        }
+      }
+    }
+    const abortAddr = globalExport('abort', 'libc.so');
+    if (abortAddr) {
+      try {
+        retained.push(Interceptor.attach(abortAddr, {
+          onEnter() {
+            const tid = Process.getCurrentThreadId();
+            note('INTERCEPTED_ABORT tid=' + tid + ' pid=' + Process.id);
+          }
+        }));
+        note('ATTACHED_ABORT_READY');
+      } catch (e) {
+        note('ATTACH_ERR_abort ' + e);
+      }
+    }
+    function guardJavaVM(vm) {
+      if (!vm || vm.isNull()) return;
+      try {
+        const vtable = vm.readPointer();
+        const detachOffset = Process.pointerSize * 5;
+        const origDetach = vtable.add(detachOffset).readPointer();
+        if (origDetach.isNull()) return;
+        note('GUARDING_JavaVM vm=' + vm + ' vtable=' + vtable + ' detach=' + origDetach);
+        Memory.protect(vtable, Process.pointerSize * 8, 'rwx');
+        const safeDetach = new NativeCallback(function (vmPtr) {
+          note('SAFELY_INTERCEPTED_JavaVM_DetachCurrentThread');
+          return 0;
+        }, 'int', ['pointer']);
+        vtable.add(detachOffset).writePointer(safeDetach);
+        try {
+          Interceptor.replace(origDetach, safeDetach);
+        } catch (e) {}
+        note('GUARDED_JavaVM_SUCCESS');
+      } catch (e) {
+        note('FAILED_guardJavaVM ' + e);
+      }
+    }
+    try {
+      if (Java.available && Java.vm) {
+        guardJavaVM(Java.vm.handle);
+      }
+    } catch (e) {}
+    for (const sym of ['_ZN3art3JII18DetachCurrentThreadEP7_JavaVM', '_ZN3art7Runtime19DetachCurrentThreadEv', '_ZN3art7Runtime19DetachCurrentThreadEb']) {
+      const address = globalExport(sym, 'libart.so');
+      if (address) {
+        try {
+          Interceptor.replace(address, new NativeCallback(function (vm) {
+            note('GUARDED_DetachCurrentThread symbol=' + sym);
+            return 0;
+          }, 'int', ['pointer']));
+          note('DETACH_HOOK_READY symbol=' + sym);
+        } catch (e) {}
+      }
+    }
     note('OFFLINE_IO_AUDIT_READY');
     let installed = false;
     function installGameHook() {
         if (installed) return;
         const module = Process.findModuleByName('libgame.so');
         if (!module) return;
+        installed = true;
+        note('INSTALL_GAME_HOOK_TRIGGERED');
+        const setJavaVM = module.findExportByName('_ZN7cocos2d9JniHelper9setJavaVMEP7_JavaVM');
+        if (setJavaVM) {
+          retained.push(Interceptor.attach(setJavaVM, {
+            onEnter(args) {
+              guardJavaVM(args[0]);
+            }
+          }));
+        }
         // The native startup also initializes Firebase directly, independently
         // of the disabled Java bridge. Offline builds have no messaging service.
         if (!nativeBootstrapReady) {
@@ -499,7 +612,7 @@ rpc.exports = {
     const loaderExport = name => {
       const local = linker && linker.findExportByName ? linker.findExportByName(name) : null;
       if (local) return local;
-      return Module.findGlobalExportByName ? Module.findGlobalExportByName(name) : null;
+      return globalExport(name, 'linker64') || globalExport(name, 'linker');
     };
     let hookedLoader = 0;
     for (const symbol of ['__loader_dlopen', '__loader_android_dlopen_ext']) {
@@ -524,7 +637,7 @@ rpc.exports = {
     if (hookedLoader === 0) {
       note('STARTUP_LOADER_FALLBACK_PUBLIC');
       for (const symbol of ['android_dlopen_ext', 'dlopen']) {
-        const address = Module.findGlobalExportByName ? Module.findGlobalExportByName(symbol) : null;
+        const address = globalExport(symbol, 'libdl.so');
         if (!address) {
           note('STARTUP_LOADER_HOOK_UNAVAILABLE symbol=' + symbol);
           continue;
@@ -541,6 +654,17 @@ rpc.exports = {
         }));
         note('STARTUP_LOADER_HOOK_READY symbol=' + symbol);
       }
+      for (const symbol of ['pthread_create', 'dlsym']) {
+        const address = globalExport(symbol, 'libc.so');
+        if (address) {
+          retained.push(Interceptor.attach(address, {
+            onEnter() {
+              if (!installed && Process.findModuleByName('libgame.so')) installGameHook();
+            }
+          }));
+        }
+      }
+      note('STARTUP_EMULATOR_BRIDGE_ATTACHED');
     }
     installGameHook();
     note('initialized stage=' + stage + ' speed=' + scale);

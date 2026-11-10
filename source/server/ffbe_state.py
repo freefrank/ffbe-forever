@@ -343,40 +343,31 @@ def repair_legacy_resource_skips(player, available):
         print(f'resource recovery: restored {count} scenes skipped by the old loader', flush=True)
 
 
-LIVE_MAILBOX_URL = "https://gitlab.com/clbng28/exvius-live-feed/-/raw/main/mailbox.json"
+LIVE_MAILBOX_URL = "https://exvius-live-feed-de2be7.gitlab.io/mailbox.json"
 
 
 def _fetch_live_mailbox_bytes(url: str, timeout_ms: int = 4000) -> bytes | None:
+    """Download the live mailbox. TLS certificates are VERIFIED: mail attachments grant items, so an
+    unauthenticated channel would let anyone on the network hand out rewards."""
     bust_url = url + ("&" if "?" in url else "?") + f"t={int(time.time())}"
     try:
-        from java import jclass
-        URL = jclass("java.net.URL")
-        ByteArrayOutputStream = jclass("java.io.ByteArrayOutputStream")
-        conn = URL(bust_url).openConnection()
-        conn.setConnectTimeout(timeout_ms)
-        conn.setReadTimeout(timeout_ms)
-        conn.setUseCaches(False)
-        if conn.getResponseCode() != 200:
-            return None
-        stream = conn.getInputStream()
-        try:
-            out = ByteArrayOutputStream()
-            buf = bytearray(8192)
-            while True:
-                n = stream.read(buf)
-                if n <= 0:
-                    break
-                out.write(buf, 0, n)
-            return bytes(out.toByteArray())
-        finally:
-            stream.close()
+        # The app's own downloader: verified TLS using Android's CA certificates, follows GitLab Pages' 308
+        # redirects, and falls back to Android's HTTPS client. Absent on the desktop server.
+        import android_game
+        data = android_game._fetch_remote_bytes(bust_url, timeout_ms)
+        if data:
+            return data
     except Exception:
-        try:
-            import urllib.request
-            with urllib.request.urlopen(bust_url, timeout=timeout_ms / 1000.0) as resp:
-                return resp.read() if resp.status == 200 else None
-        except Exception:
-            return None
+        pass
+    try:
+        import urllib.request
+        req = urllib.request.Request(bust_url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=timeout_ms / 1000.0) as resp:   # default context: verifies
+            if resp.status == 200:
+                return resp.read()
+    except Exception:
+        pass
+    return None
 
 
 def _numeric_mail_id(mid: str) -> str:

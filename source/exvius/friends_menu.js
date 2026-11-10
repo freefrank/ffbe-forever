@@ -7,7 +7,7 @@ export function installFriendsMenu(module, note, retained) {
   const base = fn('_ZN12SpriteButton13getBaseSpriteEv', 'pointer', ['pointer']);
   const caption = fn('_ZNK12SpriteButton20getBaseCaptionSpriteEv', 'pointer', ['pointer']);
   const opacity = fn('_ZN7cocos2d4Node10setOpacityEh', 'void', ['pointer', 'uchar']);
-  const blocked = new Set(['share_btn', 'facebook_btn', 'reinforcement_setting_btn']);
+  const blocked = new Set(['share_btn', 'facebook_btn']);
   const topFrames = [];
   function value(text) {
     const tag = text.readU8();

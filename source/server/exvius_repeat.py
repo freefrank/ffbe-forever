@@ -249,6 +249,11 @@ def repeat_challenge_rewards(spec, mid, plaintext):
     for blocked in result['blocked']:
         _note('repeat challenge %s withheld: %s' % (blocked['id'], blocked['reason']))
     kinds = {reward['kind'] for entry in result['paid'] for reward in entry['rewards']}
+    if kinds.intersection((10, 20, 21, 22, 23)):
+        # Same trigger normal drops use: without it a granted item/equipment/materia/unit is saved but the
+        # client only sees it after its next full sync (a restart).
+        spec = dict(spec)
+        spec.setdefault('B71MekS8', [])
     if 27 in kinds:
         spec = dict(spec, **{'4hPYneL3': State.player.vision_card_rows()})
     if 28 in kinds:

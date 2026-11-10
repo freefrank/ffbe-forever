@@ -545,7 +545,7 @@ if __name__ == "__main__":
 
     # Targets map to: (out_apk_path, include_bonus, branch, modern_home)
     build_targets = {
-        "forever":          ("release/FFBE-Forever.apk", False, "main", False),
+        "forever":          ("release/FFBE-Forever.apk", True, "main", True),
         "standard-classic": ("release/exvius-offline-v0.1.24-standard-classic.apk", False, "main", False),
         "standard-modern":  ("release/exvius-offline-v0.1.24-standard-modern.apk", False, "main", True),
         "bonus-classic":    ("release/exvius-offline-v0.1.24-bonus-classic.apk", True, "main", False),

@@ -30,7 +30,7 @@ import org.json.JSONObject;
 
 /** One complete first download, cached offline play, and static release updates. */
 public final class DataUpdates {
-    private static final String LATEST = "https://gitlab.com/clbng28/exvius-live-feed/-/raw/main/data/latest.json";
+    private static final String LATEST = "https://clbng28.gitlab.io/exvius-live-feed/data/latest.json";
     private static final String ASSETS = "https://github.com/Elvlin/exvius-offline/releases/download/";
     private static final String CUSTOM_ASSETS = "https://gitlab.com/clbng28/exvius-live-feed/-/releases/";
     private static final AtomicBoolean working = new AtomicBoolean();

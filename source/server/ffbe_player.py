@@ -1016,6 +1016,7 @@ def serve_mail(spec, reply_id, plaintext):
         out = dict(spec) if isinstance(spec, dict) else {}
         out["qja26wHb"] = State.player.mail_rows()
         out["t8TPs6o2"] = State.player.mail_counters()
+        out.update(State.player.currency_groups())
         return out
     if reply_id == "XK7efER9":
         row = {}
