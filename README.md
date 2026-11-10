@@ -2,10 +2,6 @@
 
 **The Progressive Historical Edition of Final Fantasy Brave Exvius Offline.**
 
-**[Download FFBE-Forever.apk (144 MB)](https://github.com/Frostzone123/ffbe-forever/releases/download/v1.0.0/FFBE-Forever.apk)**
-
-**[View Latest Release & Notes](https://github.com/Frostzone123/ffbe-forever/releases/latest)**
-
 ---
 
 ## What is FFBE-Forever?
