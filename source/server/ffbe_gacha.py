@@ -1,0 +1,1036 @@
+#!/usr/bin/env python3
+"""ffbe_gacha.py — the GACHA axis: the authored banner layer, the pool/cost grammar, and the server-authoritative pull.
+
+It is the largest module by line count and the one most likely to be edited by someone new, because the
+banner data is JSON and inviting. The rule that keeps it honest: **the rates are ours.** They were
+transmitted, never shipped, so nothing in this module is recovered data unless the docstring says so --
+`gacha_community_rates.md` is the source for the community-sourced halves and every authored default is
+labelled at its definition.
+
+Extracted 2026-09-26 from `capture_server.py` (docs/SERVER_REFACTOR_PLAN.md, Phase 3, last seam).
+"""
+from __future__ import annotations
+
+import copy, json, os, re
+
+from ffbe_config import *          # noqa: F401,F403 -- constants; the table has no behaviour
+import ffbe_state as st           # the REBOUND runtime state; see ffbe_state's docstring
+from ffbe_state import State, _note
+from player_state import COST_KINDS, cost_numeric_kind
+from data_paths import TEXT_DIR
+
+
+__all__ = [
+    "GACHA_PLAYER_REFRESH_GROUPS",
+    "all_banners",
+    "authored_banners",
+    "banner_art_index",
+    "area_art_index",
+    "button_art_index",
+    "campaign_selection",
+    "catalogue_banners",
+    "community_banners",
+    "gacha_button_base",
+    "gacha_field_units",
+    "gacha_groups",
+    "gacha_offer_for",
+    "gacha_only_ids",
+    "gacha_secondary_detail_id",
+    "gacha_tutorial_award",
+    "serve_gacha",
+    "serve_gacha_info",
+    "standard_banners",
+    "unit_name",
+]
+
+_BANNER_ART_INDEX: dict = {}
+def banner_art_index() -> dict:
+    """basename -> extracted file, built once (the banner CPK trees are small)."""
+    if not _BANNER_ART_INDEX:
+        for root in BANNER_ART_ROOTS:
+            for dirpath, _dirs, files in os.walk(root):
+                for fn in files:
+                    _BANNER_ART_INDEX.setdefault(fn, os.path.join(dirpath, fn))
+    return _BANNER_ART_INDEX
+_AREA_ART_INDEX: dict = {}
+def area_art_index() -> dict:
+    """basename -> extracted file for the AREA art (the gate/list tile art family).
+
+    A separate index from the banners on purpose: the two live in different CPK trees, so a name collision
+    between them would be a coincidence rather than a meaning. Built once (2681 PNGs).
+    """
+    if not _AREA_ART_INDEX:
+        for root in AREA_ART_ROOTS:
+            for dirpath, _dirs, files in os.walk(root):
+                for fn in files:
+                    _AREA_ART_INDEX.setdefault(fn, os.path.join(dirpath, fn))
+    return _AREA_ART_INDEX
+_BUTTON_ART_INDEX: dict = {}
+def button_art_index() -> dict:
+    if not _BUTTON_ART_INDEX:
+        for root in BUTTON_ART_ROOTS:
+            for dirpath, _dirs, files in os.walk(root):
+                for fn in files:
+                    _BUTTON_ART_INDEX.setdefault(fn, os.path.join(dirpath, fn))
+    return _BUTTON_ART_INDEX
+def _btn_exists(base: str) -> bool:
+    idx = button_art_index()
+    return f"{base}_1.png" in idx or f"{base}_ticket_1.png" in idx
+def _primary_cost(banner: dict) -> dict:
+    """The banner's FIRST cost entry as a dict (for a class check). `cost` may be a LIST (multi-entry)."""
+    cost = banner.get("cost")
+    if isinstance(cost, list):
+        cost = cost[0] if cost else {}
+    return cost if isinstance(cost, dict) else {}
+def gacha_button_base(banner: dict) -> str:
+    """`img_btn` base: `gacha_btn_n` for the friend-point summon, else `gacha_btn_r` (see the note above)."""
+    kind = str(_primary_cost(banner).get("kind") or "")
+    return "gacha_btn_n" if kind == "friend_point" else "gacha_btn_r"
+_UNIT_NAMES: dict = {}
+def unit_name(master_id) -> str:
+    """The English display name of a unit master id (shipped `F_TEXT_UNITS_NAME`), "" if unknown."""
+    if not _UNIT_NAMES:
+        path = os.path.join(TEXT_DIR, "F_TEXT_UNITS_NAME.ndjson")
+        try:
+            with open(path, encoding="utf-8") as fh:
+                for ln in fh:
+                    ln = ln.strip()
+                    if not ln:
+                        continue
+                    r = json.loads(ln)
+                    m = re.match(r"MST_UNIT_NAME_(\d+)$", str(r.get("key", "")))
+                    if m:
+                        v = r.get("v")
+                        _UNIT_NAMES[m.group(1)] = v[0] if isinstance(v, list) and v else str(v)
+        except (OSError, ValueError):
+            pass
+    return _UNIT_NAMES.get(str(master_id), "")
+_GACHA_TEXT_IDS: set = set()
+def missing_gacha_names(banners: list) -> dict:
+    """`{id: name}` for the banners whose `MST_GACHA_NAME_<id>` the shipped text table (`F_TEXT_GACHA`) lacks
+    -- the detail header otherwise prints the raw key. The summon hook answers `TextManager::getText` with these."""
+    if not _GACHA_TEXT_IDS:
+        try:
+            with open(os.path.join(TEXT_DIR, "F_TEXT_GACHA.ndjson"), encoding="utf-8") as fh:
+                for ln in fh:
+                    m = re.search(r'"MST_GACHA_NAME_(\d+)"', ln)
+                    if m:
+                        _GACHA_TEXT_IDS.add(m.group(1))
+        except OSError:
+            pass
+    return {str(b["id"]): str(b.get("name") or "Summon") for b in banners
+            if str(b["id"]) not in _GACHA_TEXT_IDS or b.get('name_override')}
+def gacha_field_units(banner: dict) -> list:
+    """The unit ids the PAY detail scene poses on its field (`GachaDetailMst.t6aQ1voV`). The community rows
+    carry the wiki's featured `unit_ids`; otherwise the pool's `featured` units. Empty -> no composite
+    (`gacha_pay_field_research.md`: an empty `t6aQ1voV` suppresses the unit poses AND the monster).
+
+    **ONE unit only.** `BUW0I4JL` carries one motion segment per unit and opcode `0` queues that unit's CG
+    (cgs type 1); with several units the scene queues several CGs and cycles through them on screen — the
+    live "flipping fast" plus a per-unit loading screen. One unit -> one pose, one load."""
+    ids = [str(u) for u in (banner.get('preview_units') or
+                            ((banner.get("community") or {}).get("unit_ids")) or [])]
+    if not ids:
+        pool = banner.get("pool")
+        if isinstance(pool, dict):
+            for t in pool.get("tiers") or []:
+                ids += [str(u) for u in (t.get("featured") or [])]
+            if not ids:
+                # General ticket/reward banners have no featured rate boost,
+                # but their real reward units can still populate the preview.
+                for tier in pool.get('tiers') or []:
+                    units = tier.get('units')
+                    if isinstance(units, list):
+                        ids += [str(unit) for unit in units if str(unit).isdigit()]
+        elif isinstance(pool, list):
+            ids += [str(row['unit_id']) for row in pool if row.get('unit_id')]
+    return ids[:1]
+_CAMPAIGN_DOC = None          # lazily loaded `gacha_campaigns.json`
+_CAMPAIGN_LOGGED = [False]    # the selection is announced once, not on every reply
+_ONLY_LOGGED = [False]        # ditto for the single-banner mode
+_STANDARD_DOC = None          # lazily loaded `gacha_standard.json`
+_STANDARD_LOGGED = [False]    # the merge is announced once, not on every reply
+def gacha_tutorial_award():
+    """The authored forced-opening award `(unitId, granted_rarity)` from `server/gacha_authored.json`.
+
+    AUTHORED, never recovered: the tutorial request carries no banner, so the client cannot be choosing it
+    (schema §3.8 / shop_gacha_scope.md §4). The id is a real `F_UNIT_MST` id so the unit renders.
+    """
+    try:
+        with open(GACHA_AUTHORED, encoding="utf-8") as fh:
+            award = json.load(fh).get("tutorial_award") or {}
+        return award.get("unitId"), award.get("granted_rarity")
+    except (OSError, ValueError):
+        return None, None
+def _banner_doc(path: str, *, offset: int = 0, limit: int = 0, note: str) -> list:
+    """The `banners` list from one gacha doc, sliced by `offset`/`limit`; [] and a note when unreadable."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            bs = [b for b in (json.load(fh).get("banners") or [])
+                  if isinstance(b, dict) and b.get("id")]
+    except (OSError, ValueError) as exc:  # noqa: BLE001 - a bad doc must not kill the reply
+        _note(f"gacha: {path} unreadable ({exc!r}) -- {note}")
+        return []
+    bs = bs[offset:]
+    return bs[:limit] if limit else bs
+def authored_banners() -> list:
+    """The AUTHORED banners from `gacha_authored.json`. Never a shipped/recovered table -- the gacha content
+    was transmitted, not shipped (docs/notes/gacha_reconstruction.md SS0)."""
+    return _banner_doc(GACHA_AUTHORED, note="no banner can be served")
+def catalogue_banners() -> list:
+    """Documented Global campaigns assigned to the 273 retained shipped IDs.
+    Anonymous assignments are recorded in catalogue_replacement. Off with `GACHA_CATALOGUE=0`; sliced by
+    `GACHA_CATALOGUE_OFFSET`/`GACHA_CATALOGUE_LIMIT` (the rotation window)."""
+    if not GACHA_CATALOGUE_ON:
+        return []
+    return _banner_doc(GACHA_CATALOGUE, offset=GACHA_CATALOGUE_OFFSET, limit=GACHA_CATALOGUE_LIMIT,
+                       note="serving the authored set only")
+def community_banners() -> list:
+    """Global calendar names, dates, units and art, with recorded rate sources.
+    Off with `GACHA_COMMUNITY=0`, sliced by `GACHA_COMMUNITY_LIMIT`."""
+    if not GACHA_COMMUNITY_ON:
+        return []
+    return _banner_doc(GACHA_COMMUNITY, limit=GACHA_COMMUNITY_LIMIT, note="no community calendar")
+def named_banners() -> list:
+    """The NAMED banners: one per unused real Global banner image (`gacha_named.json`). Off with `GACHA_NAMED=0`."""
+    if not GACHA_NAMED_ON:
+        return []
+    return _banner_doc(GACHA_NAMED, note="no named banners")
+def standard_banners() -> list:
+    """The STANDARD families (SW-75) from `gacha_standard.json` -- the static, never-campaign-tied FREE-tab
+    summons. Authored (`source: standard-authored`); the ids/titles are shipped. Off unless `GACHA_STANDARD=1`."""
+    if not GACHA_STANDARD_ON:
+        return []
+    global _STANDARD_DOC
+    if _STANDARD_DOC is None:
+        try:
+            with open(GACHA_STANDARD_FILE, encoding="utf-8") as fh:
+                _STANDARD_DOC = json.load(fh)
+        except (OSError, ValueError) as exc:  # noqa: BLE001 - a bad standard file must not kill the reply
+            _note(f"gacha standard: {GACHA_STANDARD_FILE} unreadable ({exc!r}) -- serving none")
+            _STANDARD_DOC = {}
+    return [b for b in (_STANDARD_DOC.get("banners") or [])
+            if isinstance(b, dict) and b.get("id") and b.get("serve", True)]
+def campaign_selection() -> tuple | None:
+    """`(standard_ids, allowed_ids, label)` for the active campaign, or None when serving everything.
+    A campaign is a SELECTION -- the standard set plus one community release month. The key comes from
+    `GACHA_CAMPAIGN`, or from the campaign file's own `default` when that env var is UNSET (so a reset cannot
+    lose it); `all`/`off`/`0` explicitly disables the filter."""
+    global _CAMPAIGN_DOC
+    key = str(st.GACHA_CAMPAIGN or "").strip()
+    if key.lower() in GACHA_CAMPAIGN_OFF:
+        return None
+    if _CAMPAIGN_DOC is None:
+        try:
+            with open(GACHA_CAMPAIGN_FILE, encoding="utf-8") as fh:
+                _CAMPAIGN_DOC = json.load(fh)
+        except (OSError, ValueError) as exc:  # noqa: BLE001 - a bad campaign file must not kill the reply
+            _note(f"gacha campaign: {GACHA_CAMPAIGN_FILE} unreadable ({exc!r}) -- serving EVERYTHING")
+            _CAMPAIGN_DOC = {}
+    doc = _CAMPAIGN_DOC or {}
+    if not key:
+        key = str(doc.get("default") or "")     # the file's default, not "everything"
+        if not key:
+            return None
+    camp = (doc.get("campaigns") or {}).get(key)
+    if not camp:
+        known = sorted((doc.get("campaigns") or {}))
+        _note(f"gacha campaign: no campaign {key!r} ({len(known)} known: "
+              f"{', '.join(known[:8])}...) -- serving EVERYTHING")
+        return None
+    std = {str(e["id"]) for e in (doc.get("standard") or []) if isinstance(e, dict) and e.get("id")}
+    ids = std | {str(e["id"]) for e in (camp.get("banners") or [])
+                 if isinstance(e, dict) and e.get("id")}
+    return std, ids, str(camp.get("label") or key)
+def gacha_only_ids() -> set:
+    """The ids `GACHA_ONLY` (or `server/gacha_only.txt`) restricts the served set to; empty = no restriction."""
+    raw = str(GACHA_ONLY or "").strip()
+    if raw.lower() in GACHA_CAMPAIGN_OFF:
+        return set()
+    if not raw:
+        try:
+            with open(GACHA_ONLY_FILE, encoding="utf-8") as fh:
+                raw = " ".join(fh.read().split())
+        except OSError:
+            return set()
+    return {t for t in (s.strip() for s in raw.replace(",", " ").split()) if t}
+_NV_POOL_IDS = ["100031007", "100031507", "100031607", "100031707", "100031907", "100032207", "100032607", "100032707", "100032807", "100033007", "100033107", "100033207", "100033407", "100033907", "100034107", "100034307", "100034407", "100034707", "100035107", "100035307", "100035507", "100035807", "100035907", "100037107", "100037207", "100037307", "100037507", "100037607", "100037807", "100037907", "100038007", "100038107", "100038207", "100038307", "100038407", "100038507", "100038607", "100038807", "100038907", "100039007", "100039307", "100039407", "100039507", "100039607", "100039807", "100039907", "100040007", "100040107", "100040207", "100040307", "100040407", "100040607", "100040807", "100041007", "100041207", "100041407", "100041707", "100041907", "100042407", "100042807", "100042907", "100044807", "100044907", "100045007", "100045107", "201000607", "201000707", "201000807", "202001907", "202002307", "202002407", "203004207", "203004407", "204002907", "204003007", "204003107", "204003207", "204003307", "205001407", "205001607", "205001707", "205001807", "205002007", "206002507", "206002607", "206002807", "206002907", "206003207", "206003307", "207001507", "207002007", "207002207", "207002307", "207002407", "207002607", "207002707", "207002807", "208002107", "208002207", "208002307", "208002507", "208002607", "208002707", "209002807", "209002907", "209003107", "209003207", "209003407", "210002107", "210002207", "210002307", "210002407", "210002507", "210002607", "210002707", "210003007", "211001507", "211001707", "212002207", "212002407", "212002507", "212002607", "213001407", "213001507", "215002407", "215002907", "215003007", "249000407", "249000507", "249000607", "254002207", "254002307", "254002507", "258000107", "258000207", "306001407", "306001507", "312000517", "312000617", "312001007", "331001007", "331001107", "338000607", "339000607", "339000707", "340000107", "340000207", "340000307", "342000107", "342000207", "342000307", "344000107", "344000207", "344000307", "344000507", "344000607", "344000707", "345000107", "401009907", "401010007", "401010107", "401010207", "401010407", "401010507", "401010607", "401010707", "401010807", "401010907", "401011207", "401011307", "401011407", "401011607", "401011707", "401011907", "401012007", "401012107", "401012207", "401012307", "401012407", "401012507", "401012707", "401012807", "401012907", "401013007", "401013107", "401013207", "401013307", "401013407", "401013507", "401013607", "401013707", "401013807", "401013907", "401014107", "401014207", "401014307", "401014407", "401014507", "401014607", "401014807", "401014907", "401015007", "401015107", "401015407", "401015507", "401016307", "401016407", "401016507"]
+_STAR5_POOL_IDS = ["100000315", "100005805", "100005905", "100006105", "100006805", "100007205", "100007505", "100007705", "100008005", "100008205", "100008605", "100009105", "100009805", "100010005", "100010405", "100010805", "100011305", "100011705", "100011805", "100011905", "100012005", "100012405", "100012505", "100012605", "100013305", "100013805", "100014005", "100015405", "100015805", "100016205", "100016905", "100017105", "100017505", "100017605", "100017905", "100018305", "100018705", "100019105", "100019205", "100019505", "100019905", "100020005", "100020505", "100020605", "100020905", "100021405", "100021705", "100021905", "100022005", "100022205", "100022305", "100022805", "100023005", "100023205", "100023305", "100023605", "100024105", "100024205", "100024305", "100024805", "100025805", "100025905", "100027105", "100027205", "100027305", "100027405", "100027505", "100027605", "100027705", "100027905", "100028205", "100028305", "100028705", "100029305", "100029905", "100030005", "100030105", "100030205", "100030705", "100031105", "100031205", "100031305", "100031805", "100032005", "100032105", "100032305", "100033305", "100033505", "100034205", "201000405", "202000505", "202001605", "202001705", "202002105", "203000105", "203000205", "203001305", "203001405", "203001605", "203001905", "203004305", "204000115", "204001505", "204001605", "204001705", "204002205", "204002605", "205000905", "205001005", "205001105", "205001205", "205001305", "205001505", "206000125", "206001005", "206001905", "206002005", "206002105", "206002205", "206002305", "206002405", "206002705", "206003005", "206003105", "207000105", "207000305", "207000405", "207000505", "207000605", "207000805", "207001005", "207001105", "207001205", "207001405", "207001605", "207001705", "207002105", "207002505", "208000105", "208000205", "208000505", "208000605", "208001005", "208001505", "209000705", "209001105", "209001405", "209001505", "209001805", "209002105", "209002205", "209003005", "210000105", "210000205", "210000405", "210000605", "210000905", "210001005", "210001105", "210001805", "211000405", "211000805", "211000905", "211001205", "211001305", "212000505", "212000905", "212001505", "212001605", "212001905", "212002005", "212002305", "213000105", "213001005", "213001105", "213001205", "213001305", "215000105", "215000205", "215000505", "215000605", "215000705", "215000805", "215001105", "215002005", "215002105", "215002305", "215002705", "249000105", "249000205", "249000305", "250000105", "250000305", "253000105", "253000115", "253000205", "253000215", "253000805", "253001005", "253001305", "254000105", "254000205", "254000905", "254001505", "254001605", "254001805", "254001905", "302000405", "302000605", "302000705", "302000905", "302001305", "302001405", "304000105", "304000405", "306000105", "306000905", "310000105", "317000105", "318000105", "330000105", "330000205", "330000305", "330000605", "330000805", "331000105", "331000205", "331000405", "331000705", "331000805", "334000105", "334000205", "335000105", "335000205", "335000305", "335000405", "337000505", "337000605", "337000805", "338000105", "338000205", "338000305", "338000805", "338000905", "339000105", "339000305", "339000405", "401000205", "401000305", "401001105", "401001205", "401001405", "401001705", "401002005", "401002405", "401002605", "401002705", "401002905", "401003505", "401003805", "401003905", "401004005", "401004405", "401004505", "401004605", "401004705", "401004805", "401004905", "401005005", "401005305", "401005405", "401005705", "401005905", "401006005", "401006105", "401006205", "401006405", "401006505", "401006605", "401006705", "401006805", "401006905", "401007005", "401007105", "401007205", "401007405", "401007605", "401007705", "401007905", "401008005", "401008105", "401008205", "401008305", "401008405", "401008505", "401008605", "401008705", "401008805", "401008905", "401009005", "401009105", "401009805"]
+
+def all_banners() -> list:
+    """Catalogue + community + authored; the authored (curated FOCUSED SET) OVERRIDES by id so its exact
+    art/cost/pool is kept. Ids never collide (generated/catalogue 1-8xxxxx, community 9xxxxxx, curated low).
+    `GACHA_CAMPAIGN` slices the result to standard + one campaign period (see `campaign_selection`);
+    `GACHA_STANDARD=1` then merges the STANDARD families (`standard_banners()`) on top of that slice."""
+    by_id: dict[str, dict] = {}
+    for b in catalogue_banners():
+        by_id[str(b["id"])] = b
+    for b in community_banners():
+        by_id[str(b["id"])] = b
+    for b in named_banners():
+        by_id[str(b["id"])] = b
+    for b in authored_banners():
+        bid = str(b.get("id"))
+        by_id[bid] = b
+    if "9900001" not in by_id:
+        by_id["9900001"] = {
+            "id": "9900001",
+            "type": "step",
+            "name": "United Forces Step-Up Summon",
+            "historical_name": "United Forces Step-Up Summon",
+            "detail_id": "990000101",
+            "exe_type": "primary",
+            "schedule": {
+                "disp_order": 2005,
+                "banner_type": 0,
+                "window": {"from": "2026-01-01 00:00:00", "to": "2030-12-31 23:59:59"}
+            },
+            "art": {
+                "banner": "baebcb30e5ce42931b56e372607d211c.png",
+                "detail_banner": "baebcb30e5ce42931b56e372607d211c_01.png",
+                "detail_extra": [
+                    "baebcb30e5ce42931b56e372607d211c_02.png",
+                    "baebcb30e5ce42931b56e372607d211c_03.png",
+                    "baebcb30e5ce42931b56e372607d211c_04.png",
+                    "baebcb30e5ce42931b56e372607d211c_05.png",
+                    "baebcb30e5ce42931b56e372607d211c_06.png"
+                ],
+                "anime_file": "gacha_animation",
+                "anime_name": "gacha_moogle_rare/anime",
+                "img_btn": "gacha_btn_n"
+            },
+            "pool": {
+                "tiers": [
+                    {"rarity": 7, "rate": 0.05, "units": list(_NV_POOL_IDS)},
+                    {"rarity": 5, "rate": 0.95, "units": list(_STAR5_POOL_IDS)}
+                ]
+            },
+            "steps": [
+                {"cost": {"kind": "lapis", "amount": 3000}, "draws": 6},
+                {"cost": {"kind": "lapis", "amount": 4000}, "draws": 8},
+                {"cost": {"kind": "lapis", "amount": 4000}, "draws": 9},
+                {"cost": {"kind": "lapis", "amount": 4500}, "draws": 10},
+                {"cost": {"kind": "lapis", "amount": 4500}, "draws": 10},
+                {"cost": {"kind": "lapis", "amount": 5000}, "draws": 11, "guarantee": {"rarity": 7, "count": 1}}
+            ],
+            "gacha_layout": 2,
+            "lap_limit": 0,
+            "source": "authored"
+        }
+    if "9900001" in by_id:
+        b = by_id["9900001"]
+        pool_ids = []
+        if st.State.player:
+            pool_ids = list(st.State.player.data.get("custom_stepup_pool") or [])
+        nv_rateups = []
+        star5_rateups = []
+        norm_ids = []
+        try:
+            from player_state import unit_mst
+        except Exception:
+            unit_mst = lambda _: {}
+        for uid in pool_ids:
+            u_s = str(uid)
+            if u_s.endswith("17") and len(u_s) >= 9:
+                u_s = u_s[:-2] + "07"
+            elif u_s.endswith("37") and len(u_s) >= 9:
+                u_s = u_s[:-2] + "27"
+            elif u_s.endswith("07") and len(u_s) >= 9:
+                cand_nvp = u_s[:-2] + "27"
+                mst_cand = unit_mst(cand_nvp) or {}
+                if str(mst_cand.get("5Mgpv8hJ")) == "2":
+                    u_s = cand_nvp
+            if u_s not in norm_ids:
+                norm_ids.append(u_s)
+        pool_ids = norm_ids
+        try:
+            from player_state import unit_mst
+            for uid in pool_ids:
+                u_str = str(uid)
+                u_info = unit_mst(u_str) or {}
+                rarity = int(u_info.get("9fW0TePj") or 7)
+                if rarity == 7:
+                    nv_rateups.append(u_str)
+                else:
+                    star5_rateups.append(u_str)
+        except Exception:
+            pass
+        has_rateup = bool(nv_rateups or star5_rateups)
+        if not has_rateup:
+            b["locked_no_rateup"] = True
+            b["name"] = "United Forces Step-Up [Locked: Tap Drop Rates]"
+        else:
+            b.pop("locked_no_rateup", None)
+            b["name"] = "United Forces Step-Up Summon"
+        for tier in (b.get("pool") or {}).get("tiers", []):
+            t_rarity = int(tier.get("rarity") or 0)
+            if t_rarity == 7:
+                tier_units = list(tier.get("units") or [])
+                if len(tier_units) < 50:
+                    tier_units = list(_NV_POOL_IDS)
+                if nv_rateups:
+                    tier["featured"] = nv_rateups
+                    tier["featured_share"] = 0.60
+                    for u in nv_rateups:
+                        if u not in tier_units:
+                            tier_units.append(u)
+                tier["units"] = tier_units
+            elif t_rarity == 5:
+                tier_units = list(tier.get("units") or [])
+                if len(tier_units) < 50:
+                    tier_units = list(_STAR5_POOL_IDS)
+                if star5_rateups:
+                    tier["featured"] = star5_rateups
+                    tier["featured_share"] = 0.60
+                    for u in star5_rateups:
+                        if u not in tier_units:
+                            tier_units.append(u)
+                tier["units"] = tier_units
+        if nv_rateups and b.get("steps") and len(b["steps"]) >= 6:
+            b["steps"][5]["guarantee"]["any_of"] = nv_rateups
+        by_id["9900001"] = b
+    # Archive identity merging shows a replacement and its calendar alias once.
+    # Keep both IDs resolvable for requests already issued by an older client.
+    only = gacha_only_ids()
+    if only:
+        kept = {k: v for k, v in by_id.items() if k in only}
+        if "9900001" in by_id:
+            kept["9900001"] = by_id["9900001"]
+        missing = sorted(only - set(kept))
+        if not _ONLY_LOGGED[0]:
+            _ONLY_LOGGED[0] = True
+            _note(f"gacha ONLY: serving {len(kept)} of {len(by_id)} banner(s) "
+                  f"({', '.join(sorted(kept))})" + (f" -- UNKNOWN ids: {', '.join(missing)}" if missing else ""))
+        return list(kept.values())
+    sel = campaign_selection()
+    if sel:
+        kept = {k: v for k, v in by_id.items() if k in ids}
+        if "9900001" in by_id:
+            kept["9900001"] = by_id["9900001"]
+        if not _CAMPAIGN_LOGGED[0]:
+            _CAMPAIGN_LOGGED[0] = True
+            _note(f"gacha campaign {st.GACHA_CAMPAIGN or '(file default)'!r} "
+                  f"({label}): serving {len(kept)} banner(s) "
+                  f"= {len(std)} standard + {len(set(kept) - std)} campaign, of {len(by_id)} available")
+        result = list(kept.values())
+    else:
+        result = list(by_id.values())
+    # The STANDARD families are evergreen: merged ON TOP of (never filtered by) the campaign slice.
+    std_banners = standard_banners()
+    if std_banners:
+        have = {str(b["id"]) for b in result}
+        added = [b for b in std_banners if str(b["id"]) not in have]
+        if added and not _STANDARD_LOGGED[0]:
+            _STANDARD_LOGGED[0] = True
+            fams = _STANDARD_DOC.get("_meta", {}).get("families") if _STANDARD_DOC else []
+            _note(f"gacha standard: serving {len(added)} standard banner(s) "
+                  f"({len(std_banners)} available, {len(fams)} families) on top of {len(result)}")
+        result = result + added
+    return [with_global_buttons(b) for b in result]
+_GOLD_MAX = 11
+def _gold_button(cost: dict, draws) -> str:
+    """The client's own Global summon button (`gacha_btns_gold_*`, 204x96, label baked in, price drawn in its
+    bar) for one cost entry: `Summon`/`N Summons` for Lapis, `Summon Free` for a free pull, and the gold
+    button for a ticket (the client appends `_ticket` -> `Ticket Summon`). Friend point keeps `gacha_btn_n`."""
+    kind = str((cost or {}).get("kind") or "free")
+    if kind == "friend_point":
+        return "gacha_btn_n"
+    if kind == "free":
+        return "gacha_btns_gold_free_1"
+    if kind == "lapis":
+        n = int(draws or 1)
+        base = f"gacha_btns_gold_{n}"
+        return base if 1 <= n <= _GOLD_MAX else "gacha_btn_r_multi"
+    if kind in ("item", "important"):
+        if cost.get('is_coin'):
+            return 'gacha_btns_gold_1'
+        # The original large ticket button keeps its one-line caption clear
+        # of the native cost icon. The small two-line version overlaps it.
+        return "gacha_btn_r_ticket"
+    return "gacha_btns_gold_1"
+def _step_button(cost: dict, draws) -> str:
+    """The step-up scene (`GachaDetailScene`, layout 2) places the price for the big 304x136 buttons, so its
+    rows wear the big Global family: `gacha_btn_r` (Summon), `gacha_btn_r_<N>times` (2-7), `gacha_btn_r_multi`
+    (11 Summons), `gacha_btn_r_free`. The small gold art there draws the price below-right of its bar."""
+    kind = str((cost or {}).get("kind") or "free")
+    if kind == "free":
+        return "gacha_btn_r_free"
+    n = int(draws or 1)
+    if kind == "lapis" and 2 <= n <= 7:
+        return f"gacha_btn_r_{n}times"
+    if kind == "lapis" and n == 11:
+        return "gacha_btn_r_multi"
+    return "gacha_btn_r"
+def with_global_buttons(b: dict) -> dict:
+    """Point every cost of a banner at the matching Global button. The big `gacha_btn_r` art the client gets
+    otherwise draws the price on top of its baked "Summon" caption with an empty bar (phone, 2026-10-24).
+    A single-pull Lapis banner also gets the retail second button: 11 Summons for 5000 Lapis (the Global
+    10+1 price) unless it is `single_only` (the once-a-day 1/2 price summon). Authored button names are kept."""
+    if str(b.get("type")) == "friend":
+        return b
+    b = dict(b)
+    steps = b.get("steps")
+    if steps:
+        b["steps"] = [dict(st_, img_btn=st_.get("img_btn") or _step_button(st_.get("cost") or {}, st_.get("draws", 1)))
+                      for st_ in steps]
+        return b
+    cost = _primary_cost(b)
+    if not cost and not b.get("cost"):
+        return b
+    draws = b.get("draws", 1)
+    # Rare tickets are group 10020 (items 50/70/80), not the legacy EX
+    # tickets in group 10010. Publish the same group the purchase uses so
+    # the native ticket button counts and spends the player's actual items.
+    if (b.get('type') == 'normal' and cost.get('kind') == 'lapis'
+            and int(cost.get('amount') or 0) == 500 and int(draws or 1) == 1
+            and not b.get('single_only') and not b.get('daily_limit')
+            and not b.get('purchase_limit')
+            and b.get('ticket_group_id') in (None, 10010, '10010')):
+        b['ticket_group_id'] = 10020
+    if str(cost.get('kind')) in ('lapis', 'free'):
+        b['img_btn_primary'] = _gold_button(cost, draws)
+    else:
+        b.setdefault("img_btn_primary", _gold_button(cost, draws))
+    secondary = b.get('secondary_offer')
+    if isinstance(secondary, dict) and str((secondary.get('cost') or {}).get('kind')) in ('lapis', 'free'):
+        # The pay scene's price geometry belongs to the compact Global family.
+        # Retained campaign records sometimes name the large step-up button.
+        b['secondary_offer'] = dict(secondary, img_btn=_gold_button(secondary['cost'], secondary.get('draws', 1)))
+    if (str(cost.get("kind")) == "lapis" and int(draws or 1) == 1 and not b.get("secondary_offer")
+            and not b.get("single_only")
+            and not isinstance(b.get("cost"), list)):
+        b["secondary_offer"] = {"cost": {"kind": "lapis", "amount": GACHA_MULTI_LAPIS}, "draws": 11,
+                                "exe_count": 1, "img_btn": "gacha_btns_gold_11"}
+        if b.get("provenance") == "community":
+            # The community art promises "a guaranteed 5★/NV unit with every 11 summon".
+            b["secondary_offer"]["guarantee"] = {"rarity": 5}
+    return b
+def _gacha_cost_string(cost, draws: int = 1, item_id: int = 0) -> str:
+    """`GachaDetailMst.costInfo` (0GgK6ytT) = `entry ("," entry)*`, each `kind:itemId:useCost:exeCount`
+    (`parseCostInfo` 0x1cec090; `getUseCostValue` reads field[2], `getExeCount` field[3] --
+    `gacha_banner_types.md` SS4). `draws` is a legacy name for exeCount, the PURCHASE count.
+    GL9 multiplies the displayed cost by it. Pass 1 for a fixed multi-unit offer or step;
+    banner.draws / step.draws separately controls how many units the server awards.
+    Friend point = kind 51 -- `isFriendGacha` 0x1cecb24 is exactly that test. Empty string = no cost.
+
+    `cost` may be a DICT (one entry) or a LIST of dicts (the `isCostInfoMulti` form) -- the PAY detail scene
+    builds its buttons from the entries (`GachaPayDetailScene::setBtnLayout` 0x2157b94 reads `GACHA_MULTI` + the
+    left/right prices + `_ticket`), so a single/double/ticket banner needs an entry per offer. An entry's own
+    `draws` overrides the row's purchase count. A fixed 11-unit offer is `50:0:5000:1`."""
+    entries = cost if isinstance(cost, list) else [cost or {}]
+    out: list = []
+    for e in entries:
+        e = e if isinstance(e, dict) else {}
+        kind = str(e.get("kind", "free"))
+        if kind not in COST_KINDS:
+            _note(f"gacha cost: unknown kind {kind!r} -- entry dropped (known: {sorted(COST_KINDS)})")
+            continue
+        num = cost_numeric_kind(kind)
+        if num == 0:
+            continue
+        d = int(e.get("draws", draws))
+        out.append(f"{num}:{int(e.get('item_id', item_id) or 0)}:{int(e.get('amount', 0))}:{d}")
+    return ",".join(out)
+def _gacha_art(art: dict, key: str) -> str:
+    """The art filename for `key` in the preferred locale. `art` may carry a `key_en` English override;
+    `GACHA_LANG=en` (default) prefers it when present, else falls back to `key` (the JP/`common_lang` file).
+    All FOCUSED-SET banners are currently `region: jp`, so this is a no-op until EN art is added."""
+    if GACHA_LANG == "en" and art.get(key + "_en"):
+        return str(art[key + "_en"])
+    return str(art.get(key, ""))
+def gacha_secondary_detail_id(b: dict) -> str:
+    """The detail id of a banner's SECOND (`exeType=2`) row. Distinct from the primary `nqzG3b2v` -- the client
+    keys the rows by it, and `GachaExeRequest.nqzG3b2v` names the row the player TAPPED, so it is also how the
+    roll resolves which offer to charge."""
+    sec = b.get("secondary_offer") or {}
+    return str(sec.get("detail_id") or (str(int(b["id"]) * 10 + 9)
+                                         if str(b["id"]).isdigit() else str(b["id"]) + "2"))
+def gacha_offer_for(banner: dict, detail_id: str):
+    """The offer the tapped detail row means, or None for the primary row (whose cost/draws are the banner's
+    own). `docs/notes/gacha_multi_button.md` SS9: the rows are `exeType`-partitioned, so the requested
+    `nqzG3b2v` is the row selector."""
+    if not detail_id or GACHA_MULTI_BTN == "0":
+        return None
+    sec = banner.get("secondary_offer")
+    if isinstance(sec, dict) and sec and gacha_secondary_detail_id(banner) == str(detail_id):
+        return sec
+    return None
+def _gacha_detail_row(b, art, detail_id, cost, draws, exe_type=None, img_btn=None) -> dict:
+    """One `GachaDetailMst` row. `RZ6z12Dt` (ticketGroupId, +0x88) is emitted only for a ticket-only banner
+    (empty cost + ticketGroupId>0 -> `isTicketOnlyGacha` true -> `TicketOnlyGachaDetailScene`);
+    `LFoU0M3v` (gachaPanelId) only when the banner declares a panel. Step-ups get one row per step, with a
+    detail id following the shipped convention `gachaId*10 + step`.
+
+    `exe_type` overrides the banner's own `exe_type` (1 primary / 2 secondary, `ijEey5f7` +0x68) so ONE banner
+    can emit several rows of different kinds. That field is the ONLY lever on the summon-button COUNT:    `GachaDetailScene::setLayout` (0x2140934) calls `setSingleButtonLayout` and `setMultiButtonLayout`
+    UNCONDITIONALLY (both behind the `scene+0x6a0` suppression flag), and each self-gates on the presence of its
+    OWN row -- `setSingleButtonLayout` (0x213cf3c) on `+0x5f0` (the `exeType==1` row), `setMultiButtonLayout`
+    (0x213d3a4, gate at 0x213d3c8) on `+0x5f8` (the `exeType==2` row). `setGachaData` (0x213ca64) fills those
+    two slots from `GachaDetailMstList::getListWithExeType(id, 1)` / `(id, 2)`. So a 1-row banner gets the
+    standard single (+ticket) button and a 2-row banner gets the three-button layout.
+    Evidence: `docs/notes/gacha_multi_button.md`."""
+    det = {"X1IuZnj2": str(b["id"]), "nqzG3b2v": str(detail_id),
+           "G4L0YIB2": str(b.get("name", "")),
+           "ijEey5f7": str(GACHA_EXE_TYPE.get(str(exe_type or b.get("exe_type", "primary")), 1)),
+           "0GgK6ytT": _gacha_cost_string(cost, draws,
+                                          (cost.get("item_id", 0) if isinstance(cost, dict) else 0)),
+           "4yT7FUqj": _gacha_banner_detail_string(_gacha_art(art, "detail_banner")),
+           "XFLm4Mx6": img_btn or gacha_button_base(b)}
+    # The BGM rides the DETAIL row (`9ZCEWn0z`/`wM9AfX6I` = +0x120/+0x124), which `getBgmMapResourceId` reads
+    # FIRST (detail -> pay detail -> Mst+0x94). EMITTED ONLY WHEN AUTHORED -- see the `GACHA_BGM_RES_ID` block
+    # above for why the default is "play nothing special and keep the home track". Emitted WITHOUT a version
+    # still works (the resource is local); `GachaEntryScene::checkDownloadGachaBgm(id, ver)` is the only reader
+    # of the version, and it is a CDN download check.
+    bgm = str(b.get("bgm", "") or GACHA_BGM_RES_ID)
+    if bgm and bgm != "0":
+        det["9ZCEWn0z"] = bgm
+        ver = str(b.get("bgm_version", "") or GACHA_BGM_RES_VERSION)
+        if ver:
+            det["wM9AfX6I"] = ver
+    if b.get("ticket_group_id") and str(exe_type or b.get("exe_type", "primary")) != "secondary":
+        det["RZ6z12Dt"] = str(b["ticket_group_id"])
+    if b.get("panel_id"):
+        det["LFoU0M3v"] = str(b["panel_id"])
+    # A once-a-day offer: `1ovyP04j` is the row's exeLimit (+0x90, "<max>:<period>").
+    # GachaDetailMst::getRemainingGachaLimit = max - today's UserGachaInfo termExeCnt for this gacha+detail
+    # (UserGachaInfoList::getObjectToday), so the client shows the offer as used once it is spent.
+    if b.get("locked_no_rateup"):
+        det["1ovyP04j"] = "0:1"
+        det["G4L0YIB2"] = "Select Rate-Up in Drop Rates First"
+    elif (b.get("daily_limit") or b.get('weekly_limit')) and str(exe_type or b.get("exe_type", "primary")) != "secondary":
+        det["1ovyP04j"] = f"{int(b.get('weekly_limit') or b['daily_limit'])}:1"
+    if b.get('boxes'):
+        det['h6Tg0oGd'] = str(b['box_id'])
+    # The PAY detail scene's FIELD composite (`gacha_pay_field_rect`): the poses come from
+    # `GachaDetailMst.t6aQ1voV` (`0:<unitId>`,...), the display names from `Rw4fS2m1` (`0:<name>`,...), and the
+    # per-unit motion from `BUW0I4JL` (one `@`-segment per unit; opcode `0` = pose the unit). An EMPTY
+    # `t6aQ1voV` makes `GachaPayDetailScene::setNewUILayout` (0x214a17c) return early -> no units AND no monster.
+    # `gacha_pay_field_research.md`; bg/monster fall back to 100022 (Earth Shrine) / 3110010 (Ochu).
+    units = gacha_field_units(b)
+    if units and str(b.get("type")) != "friend":
+        det["t6aQ1voV"] = ",".join(f"{i}:{u}" for i, u in enumerate(units))
+        names = [f"{i}:{unit_name(u)}" for i, u in enumerate(units) if unit_name(u)]
+        if names:
+            det["Rw4fS2m1"] = ",".join(names)
+        det["BUW0I4JL"] = "@".join("1,5" for _ in units)   # opcode 1 = NV/brave-shift, 5 = the LB/skill pair
+    return det
+def _gacha_banner_detail_string(banner: str) -> str:
+    """`GachaDetailMst.bannerInfo` (`4yT7FUqj`, +0xc0): the `index:file` form `parseSetBannerInfo` requires.
+
+    `GachaDetailScene::parseSetBannerInfo` `0x21433cc` reads `[mst+0xc0]` (`add x1, x2, #0xc0` at `0x21433f8`),
+    splits on `,` then `:`, and `cmp x8, #0x30` at `0x21434ac` (= 2 x 24-byte `std::string`) DROPS any entry
+    that is not exactly two fields; an accepted entry becomes `GachaBannerInfo{int @+0x0, string @+0x8}`.
+
+    **This is NOT the field that draws the entry screen's `gacha_banner` slot.** It feeds a separate
+    (virtual/address-taken) `getBannerInfoList` consumer (`0x2143a70`). The entry slot is fed by the
+    *schedule* row -- see `_gacha_schedule_banner_string`. The earlier live run with `0:<file>` here was
+    inconclusive about the entry slot for exactly that reason; the field is still kept in the 2-field form the
+    parser demands. Evidence: `docs/notes/gacha_banner_draw_path.md` S4a/S4d.
+    """
+    return f"0:{banner}" if banner else ""
+def _gacha_schedule_banner_string(banner: str, detail: str = "", extras=()) -> str:
+    """`GachaScheduleMst.bannerInfo` (`4yT7FUqj`): the MIXED form the two screens need, and they are TWO
+    different SLOTS (confirmed 2026-09-21):
+      * the **LIST** entry reads the **bare** field `+0x60` -- `GachaTopScene::setListLayout` (`0x2120880`
+        `getBannerInfo()`, then `0x21208cc` `getBannerPath(true, 0 /*main*/)` + the bare name + `createBanner`).
+        A 1-field BARE entry fills it. That slot is WIDE (a `bnr_*_rotation_*` 600x120 file).
+      * the **DETAIL** carousel reads the `vector<std::string>` at `+0x78` -- `GachaDetailScene::setBannerLayout`
+        (`0x2138e54`), fetched from the `sub` dir (`getBannerPath(true, 1)`). A **2-field `index:file`** entry
+        pushes the *string* into that vector. That slot is 640x392.
+
+    One comma entry cannot satisfy both, so serve `"<list_bare>,0:<detail_file>"`. Previously we sent ONE file
+    for both, so the wide list slot got the tall detail art.
+    Evidence: `docs/notes/gacha_banner_draw_path.md` S0/S4d/S8.
+    """
+    name = banner or GACHA_DEFAULT_BANNER_ART
+    detail = detail or name
+    extra = "".join(f",{i}:{f}" for i, f in enumerate(extras or (), 1))
+    return f"{name},0:{detail}{extra}"
+def _gacha_target_info(entry: dict) -> str:
+    """`GachaPanelGroupMst.targetInfo` (7iJpH5zZ) = `TargetType:TargetID:TargetNum:TargetRate:TargetLv`
+    (`setAnalyzeTargetInfo` 0x1ceb934 stores into +0x68/6c/70/74/78)."""
+    rate = int(round(float(entry.get("rate", 0)) * GACHA_RATE_SCALE))
+    return (f"{GACHA_TARGET_TYPE.get('unit', 10)}:{entry.get('unit_id')}:"
+            f"{int(entry.get('num', 1))}:{rate}:{int(entry.get('lv', 1))}")
+def gacha_type_code(b: dict) -> int:
+    """`GachaMst.type` (`sx4kyW0i`, +0x8c). The summon screen files each banner on a tab by it; the
+    offline archive moves event, free and ticket summons to their original tabs (`gacha_archive.wire_type`)."""
+    code = GACHA_TYPE_CODE.get(str(b.get("type", "normal")), 0)
+    if os.environ.get('EXVIUS_SUMMON_ARCHIVE') == '1':
+        from gacha_archive import wire_type
+        code = wire_type(b, code)
+    return code
+# Every banner stays available (Elv, 2026-10-24): it is served from its REAL original start date, where
+# the data has one (the community calendar's `release`, a named banner's `release`), and never ends.
+SERVED_END = "2099-12-31 23:59:59"
+
+
+def _served_start(b, window):
+    release = (b.get("community") or {}).get("release") or b.get("release")
+    try:
+        year, month, day = ([int(part) for part in str(release).split("-")[:3]] + [1, 1])[:3]  # "2024-07" = 1 July
+        return "%04d-%02d-%02d 00:00:00" % (year, month, day)
+    except (TypeError, ValueError):
+        return str(window.get("from", ""))
+
+
+def gacha_groups(banners: list) -> dict:
+    """The five banner-layer reply groups + the player's per-banner state, from the authored banners.
+    One `GachaPanelGroupMst` row PER POOL ENTRY (that row's `targetInfo` is the pool + rate)."""
+    mst, detail, sched, panel, pgroup = [], [], [], [], []
+    for configured in banners:
+        b = configured
+        if b.get('boxes'):
+            from gacha_box import detail_id, box_id
+            b = dict(b, detail_id=detail_id(State.player, b), box_id=box_id(State.player, b))
+        art = b.get("art") or {}
+        schedule_art = art  # Keep every step image in the native carousel/download catalogue.
+        steps = b.get("steps") or []
+        step_index = State.player.gacha_step(b) if steps and State.player else 0
+        if steps:
+            images = [art.get('detail_banner')] + list(art.get('detail_extra') or [])
+            art = dict(art, detail_banner=images[min(step_index, len(images) - 1)], detail_extra=[])
+        sd = b.get("schedule") or {}
+        window = sd.get("window") or {}
+        has_panel = bool(b.get("panel_id"))
+        row = {"X1IuZnj2": str(b["id"]),
+               "sx4kyW0i": str(gacha_type_code(b)),
+               "XFLm4Mx6": gacha_button_base(b),
+               "g38Pjk10": str(art.get("anime_file") or GACHA_DEFAULT_ANIME_FILE),
+               "JDFMe3A7": str(art.get("anime_name") or GACHA_DEFAULT_ANIME_NAME),
+               # GachaMst.displayType (+0x50) enables the original Drop Rates button.
+               "8s9wNSpd": "1",
+               "2RtVPS3b": "0"}
+        # `7xBNR2MH` = `GachaMst.setGachaLayout` (+0x9c). `GachaMst::isPayGacha()` (0x1cea448) is exactly
+        # `layout == 1`, and `GachaUtil::changeSummonSecondScene` (0x1a5314c branches on PLT `isPayGacha`)
+        # routes on it: **1 -> `GachaPayDetailScene`** (the GOLD lapis/ticket buttons), else the base
+        # `GachaDetailScene` (the BLUE friend button). So a pay banner MUST send 1 or it wears the friend
+        # button; a step-up sends 2 (0x1cea458). An authored `gacha_layout` still wins.
+        layout = b.get("gacha_layout")
+        if layout is None:
+            kind = str(_primary_cost(b).get("kind") or "")
+            if str(b.get("type")) == "step":
+                layout = 2
+            elif kind not in ("free", "friend_point"):
+                layout = 1                       # lapis / ticket / gil -> the pay detail scene
+        if layout:
+            row["7xBNR2MH"] = str(layout)
+        mst.append(row)
+        if steps:
+            # GL9 selects the first primary detail row. The server publishes
+            # the current step and replaces it after a successful pull.
+            step = steps[step_index]
+            sid = str(int(b["id"]) * 10 + step_index + 1)
+            # One purchase of this step. GL9 multiplies useCost by exeCount
+            # (clamped by affordability); the server's step.draws is the award count.
+            detail.append(_gacha_detail_row(b, art, sid, step.get("cost"), 1,
+                                            img_btn=step.get("img_btn")))
+        else:
+            swap = GACHA_MULTI_BTN == "swap"      # see the constant's comment: an exeType probe, not a feature
+            # exeCount (costInfo [3]) stays 1: `GachaPayDetailScene::initialize` (0x2147344) drops a row whose
+            # max play count is not 1 unless the player can pay for it more than once, and `setLayout` then
+            # dereferences the missing row (crash, phone 2026-10-24). The units drawn come from `draws`.
+            detail.append(_gacha_detail_row(b, art, b.get("detail_id", ""),
+                                            b.get("cost"), 1,
+                                            exe_type=("secondary" if swap else None),
+                                            img_btn=b.get("img_btn_primary")))
+            # A SECOND row (`exeType = 2`) is what produces the archive's three summon buttons (single /
+            # 11-summons / ticket) -- see `_gacha_detail_row`'s docstring and `gacha_multi_button.md`. Opt-in
+            # per banner via `secondary_offer`, because the shape is only PROVEN readable, not yet live-run.
+            sec = b.get("secondary_offer")
+            if GACHA_MULTI_BTN != "0" and isinstance(sec, dict) and sec:
+                detail.append(_gacha_detail_row(b, art, gacha_secondary_detail_id(b),
+                                                sec.get("cost") or b.get("cost"),
+                                                # `exe_count` is the costInfo ENTRY [3] (the client's
+                                                # `getExeCount()`/`getMaxPlayCount()`), which is NOT the same
+                                                # thing as `draws` (the units we grant). Keep it 1: with
+                                                # exeCount != 1 the pay multi button prints
+                                                # `useCost * min(have/useCost, exeCount)` AND renders the
+                                                # `GACHA_MULTI` "Nx Summon" caption -- neither is retail. The
+                                                # "11" is the button art; the 11 units come from `draws`.
+                                                # `docs/notes/gacha_multi_button.md` SS15.
+                                                sec.get("exe_count", sec.get("draws", 11)),
+                                                exe_type=("primary" if swap else "secondary"),
+                                                img_btn=sec.get("img_btn")))
+        sched.append({"X1IuZnj2": str(b["id"]),
+                      "Z0EN6jSh": str(sd.get("disp_order", 1)),
+                      "w2A76noc": str(sd.get("banner_type", 0)),
+                      "4yT7FUqj": _gacha_schedule_banner_string(_gacha_art(schedule_art, "banner"),
+                                                                 _gacha_art(schedule_art, "detail_banner"),
+                                                                 schedule_art.get("detail_extra") or ()),
+                      "VjJQ51uG": _served_start(b, window),
+                      "m8ivD4NX": SERVED_END,
+                      "N2PkD9sy": _served_start(b, window)})
+        if not has_panel:
+            continue
+        panel.append({"LFoU0M3v": str(b.get("panel_id", "")), "X1IuZnj2": str(b["id"]),
+                      "vFqVXP19": str(b.get("panel_group_id", ""))})
+        pool_rows = b.get("pool") if isinstance(b.get("pool"), list) else []
+        for i, entry in enumerate(pool_rows):
+            pgroup.append({"vFqVXP19": str(b.get("panel_group_id", "")),
+                           "q4m8aKr0": str(b.get("detail_id", "")),
+                           "7iJpH5zZ": _gacha_target_info(entry),
+                           "Z0EN6jSh": str(i)})
+    out = {GACHA_MST_TAG: mst, GACHA_DETAIL_TAG: detail, GACHA_SCHEDULE_TAG: sched,
+           GACHA_PANEL_TAG: panel, GACHA_PANEL_GROUP_TAG: pgroup}
+    for banner in banners:
+        if banner.get('boxes'):
+            from gacha_box import groups
+            for tag, rows in groups(State.player, banner).items():
+                out.setdefault(tag, []).extend(rows)
+    return out
+def serve_gacha_info(spec, reply_id: str):
+    """Attach the authored banner layer to the reply that opens the gacha screen.
+
+    `GachaEntryScene::initConnect` (0x211d7ac) sends `GachaEntryRequest` after `runDownloadMstAndRes(true)`,
+    so the reply to that request is where the client expects the list; `GachaInfoRequest` (from
+    `GachaDetailScene::updateGachaInfoRequest` 0x213ccf8) is the detail-scene refresh. A reply with neither
+    id is left byte-for-byte alone. `spec` may be None (no keyed reply) -- the groups alone are a valid body.
+    """
+    if reply_id not in GACHA_INFO_REPLIES:
+        return spec
+    banners = all_banners()
+    if not banners:
+        return spec
+    if os.environ.get('EXVIUS_SUMMON_ARCHIVE') == '1':
+        from gacha_archive import visible_banners
+        banners = visible_banners(State.player, banners)
+    out = dict(spec) if isinstance(spec, dict) else {}
+    out.update(gacha_groups(banners))
+    out[GACHA_USER_INFO_TAG] = State.player.gacha_user_rows(banners) if State.player else []
+    out[GACHA_STEP_INFO_TAG] = State.player.gacha_step_rows(banners) if State.player else []
+    _note(f"gacha: served {len(banners)} authored banner(s) on reply {reply_id}")
+    return out
+def _request_gacha(plaintext: str | None) -> dict:
+    """The client's OWN `5yLD4dYI` request node (banner id / detail id / ticket / repeat count).
+
+    `raw_decode`, NOT `json.loads`: the client's manual PKCS#7 pad leaves trailing pad bytes (the pad
+    VALUE varies with length), so `json.loads` raises "Extra data" -- same reason `mission_id_from` uses
+    raw_decode. A partial parse is harmless here: no node means the tutorial/forced-summon path.
+    """
+    if not plaintext:
+        return {}
+    try:
+        body = json.JSONDecoder().raw_decode(plaintext)[0]
+    except Exception:  # noqa: BLE001
+        return {}
+    rows = body.get(GACHA_TAG) if isinstance(body, dict) else None
+    return rows[0] if isinstance(rows, list) and rows and isinstance(rows[0], dict) else {}
+def _award_str(a):
+    """One `UJz5QED2` entry: `<type>:<unitId>:<userUnitId>:<lv>`.
+
+    `GachaResultScene::initialize` (`0x217b008`-`0x217b01c`) splits each entry on `:` and calls
+    `UserUnitInfoList::getObjectWithUserUnitID(field[2])`; a 2-field `10:<unitId>` reads field[2] out of
+    bounds and SIGSEGVs (SW-78, `docs/notes/gacha_multi_button.md` SS17). Field[3] is the fallback lv
+    (`UnitDataUtil::createMaxStatusUnitInfoForConvertUnit` `0x217b0a0`). The instance id comes from the
+    `grant_unit` that `roll_gacha`/`tutorial_gacha` already performed -- no second source.
+    """
+    base = f"10:{a['unit_id']}"
+    if a.get("instance_id") is None:
+        return base
+    return f"{base}:{a['instance_id']}:{int(a.get('level') or 1)}"
+GACHA_PLAYER_REFRESH_GROUPS = (
+    "B71MekS8",  # UserUnitInfoResponse — full roster
+    "TJ9eL80N",  # UnitEquipResponse — full per-unit equipment
+    "5Eb0Rig6",  # UserPartyDeckInfoResponse — full normal party list
+    "8PEB5o7G",  # UserActualInfoResponse — active normal party id
+    "49rQB3fP", "gP9TW2Bf", "1S8P2u9f",  # beast deck / owned espers / pieces
+)
+GACHA_OPTIONAL_REFRESH_GROUPS = ("4hPYneL3",)
+VC_EFFECT_PATTERN_BASE = 38    # F_GACHA_EFFECT_PATTERN_MST 39..44 = Vision Card rarity 1..6   # UserVisionCardInfoResponse: an NV's Vision Card
+def _gacha_player_refresh(out: dict) -> None:
+    """Push the complete player-object projection after a real award.
+
+    A gacha result tells the client which unit was awarded, but the roster, equipment and party
+    singletons are separate response objects. Without these groups, a successful award can leave the
+    result screen's unit object ahead of the lists used by the party editor. This is served data only;
+    it does not patch or alter the client.
+    """
+    if State.player is None:
+        return
+    groups = State.player.groups()
+    for tag in GACHA_PLAYER_REFRESH_GROUPS:
+        out[tag] = groups[tag]
+    for tag in GACHA_OPTIONAL_REFRESH_GROUPS:
+        if groups.get(tag):
+            out[tag] = groups[tag]
+def serve_gacha(spec, plaintext: str | None = None, reply_id=None):
+    """Make a summon real: roll an AUTHORED banner and GRANT the result into the roster.
+
+    Two paths. (1) A request naming an authored banner (`X1IuZnj2`) rolls that banner's pool at its rates,
+    spends its cost (`PlayerState.roll_gacha`), and serves the drawn units. (2) A bare/zero request is the
+    forced tutorial summon -- one authored award (SW-61). The award is `UJz5QED2` = `<type>:<id>` with type
+    10 = unit; `zoU5J3Kq` is the effect pattern, which the client does NOT validate (`shop_gacha_scope.md`
+    SS6) -- but an ABSENT pattern is the `GACHA_EFFECT_ERROR` popup, so it is always set on a real result.
+    Each `UJz5QED2` entry is `<type>:<unitId>:<userUnitId>:<lv>` (`_award_str`), not `<type>:<id>`.
+    """
+    if reply_id is not None and str(reply_id) != '9fVIioy1':
+        return spec
+    if not isinstance(spec, dict) or GACHA_TAG not in spec:
+        return spec
+    req = _request_gacha(plaintext)
+    banner = next((b for b in all_banners() if str(b["id"]) == str(req.get("X1IuZnj2"))), None)
+    out = copy.deepcopy(spec)
+    def decline():
+        # Never return the authored tutorial award for a transaction that failed.
+        out[GACHA_TAG] = [{"X1IuZnj2": str(req.get("X1IuZnj2") or "0"),
+                           "nqzG3b2v": str(req.get("nqzG3b2v") or "0"),
+                           "zJ1A6HXm": "0", "2RtVPS3b": "0", "UJz5QED2": "",
+                           "zoU5J3Kq": "1", "oY0vAuE9": "0"}]
+        if State.player:
+            out.update(State.player.currency_groups())
+        return out
+    if banner is not None:
+        # The CLIENT's request tokens (verified live 2026-09-21, `out/requests/*`, GachaExeRequest):
+        #   `2RtVPS3b` = the REPEAT COUNT (1 for a single, 10 for a 10x)  -- NOT the ticket id
+        #   `zJ1A6HXm` = the TICKET ID the player chose (12 = F_TICKET_MST item 180, the 5-star EX ticket)
+        # Reading `zJ1A6HXm` as the repeat count made a 1x ticket pull try to spend 12 tickets and refuse.
+        # NOTE the RESPONSE class (`GachaExeResponse`) uses the opposite token semantics (2RtVPS3b =
+        # `setTicketId`, zJ1A6HXm = `setRepeatCnt`; shop_gacha_scope.md S6), so the node below follows THAT.
+        repeats = int(req.get("2RtVPS3b") or 0) or 1
+        ticket_id = req.get("zJ1A6HXm")
+        # WHICH ROW was tapped: the client names it in `nqzG3b2v` (the detail row id), because the button row is
+        # `exeType`-partitioned. The 11-summons button sends repeats=1 -- the count lives in that row's own
+        # `exeCount` -- so without this the pull would charge the primary offer (`gacha_multi_button.md` SS9).
+        req_detail = str(req.get("nqzG3b2v") or "")
+        offer = gacha_offer_for(banner, req_detail)
+        _note(f"gacha: pull banner {banner['id']} row={req_detail or '?'} "
+              f"({'secondary offer' if offer else 'primary'}) repeats={repeats} ticket={ticket_id}")
+        if str(banner.get("id")) == "9900001":
+            pool_ids = list(State.player.data.get("custom_stepup_pool") or []) if State.player else []
+            if not pool_ids:
+                _note("gacha: banner 9900001 pull refused - no rate-up units selected in Drop Rates")
+                return decline()
+        if State.player and banner.get('boxes'):
+            from gacha_box import roll
+            res = roll(State.player, banner, req_detail, repeats)
+        else:
+            if State.player:
+                state_before, dirty_before = copy.deepcopy(State.player.data), State.player.dirty
+                try:
+                    res = State.player.roll_gacha(banner, repeats, ticket_id, offer=offer)
+                except Exception:
+                    State.player.data, State.player.dirty = state_before, dirty_before
+                    raise
+            else:
+                res = None
+        if not res:
+            _note(f"gacha: banner {banner['id']} pull x{repeats} (ticket {ticket_id}) refused "
+                  f"(cost/affordability, or frozen); no award")
+            return decline()
+        from ffbe_player import score_quest_action
+        from player_state import ticket_by_id, unit_mst
+        conditions = [str(banner['id'])]
+        if (banner.get('cost') or {}).get('kind') == 'friend_point':
+            # The original Rookie quest describes condition 51 as a Friend Point summon.
+            conditions.append('51')
+        ticket = ticket_by_id(res.get('ticket_id'))
+        if ticket:
+            conditions.append(f'{ticket[0]}#{ticket[1]}')
+        score_quest_action('5', res['count'], tuple(conditions))
+        State.player.record_archive({'TOTAL_NV_UNIT_GET_CNT': sum(
+            (unit_mst(award['unit_id']) or {}).get('9fW0TePj') == '7' for award in res['awards'])})
+        detail_id = res["detail_id"]
+        if offer is not None and req_detail:
+            detail_id = req_detail                            # echo the row the player tapped
+        _note(f"gacha: awarded {len(res['awards'])} draw(s) banner {banner['id']} row={detail_id} "
+              f"({'secondary offer' if offer else 'primary'}) -- the count above is what the CLIENT asked for")
+        if banner.get("steps"):   # the step's own detail row (gachaId*10 + step)
+            detail_id = str(int(banner["id"]) * 10 + res["step"] + 1)
+        node = {"X1IuZnj2": res["banner_id"], "nqzG3b2v": detail_id,
+                "zJ1A6HXm": str(res["repeats"]),                 # GachaExeResponse: setRepeatCnt
+                "2RtVPS3b": str(res.get("ticket_id") or 0),       # GachaExeResponse: setTicketId
+                "UJz5QED2": ",".join(_award_str(a) for a in res["awards"]),
+                "zoU5J3Kq": str(res["pattern_id"] or 1),
+                # possibleCnt (UserGachaResult+0x24, `getPossibleCnt` 0x1ddf980). It GATES the multi/box
+                # path: judgeExe errors at 0x21321b0 and onSceneVisible switches state when it is 0. Serve
+                # the realised pull count (>0); see notes/response_field_map.md / gaps triage 2026-09-23.
+                "oY0vAuE9": str(max(1, res['count']))}
+        if banner.get('reward_pool'):
+            node['yV45kbjw'] = '1'
+        # The native result reader splits units from other rewards by kind.
+        # GachaResultItemScene shows the latter after the unit result screen.
+        item_bonuses = res.get('reward_awards', []) + [
+            r for r in res.get('bonus_awards', []) if r['kind'] != 10]
+        if item_bonuses:
+            node['UJz5QED2'] = ','.join(filter(None, [node['UJz5QED2'],
+                ','.join(f"{r['kind']}:{r['id']}:{r['count']}" for r in item_bonuses)]))
+        # The Vision Card of each NV pulled, in pull order: "27:<card id>:<owned card key>" (comma list).
+        # UnitGetScene::touchEnded shows it after the NV (UserGachaResult::getNVResultData(true) keeps the
+        # type-27 entries; the key resolves in UserVisionCardInfoList, served below in 4hPYneL3).
+        if res.get("nv_cards"):
+            node["eb2ANT1m"] = ",".join(f"27:{c['vc_id']}:{c['user_vc_id']}" for c in res["nv_cards"])
+            # ...and its card animation, "<owned card key>:<GachaEffectPatternMst id>" in the same order
+            # (UserGachaResult::getVCEffectPatternId / getVCUserId read 8schfem9). The Vision Card patterns
+            # are 39-44: group 200009, one per card rarity 1-6, blocks gacha_vision_card_n1_c*.
+            node["8schfem9"] = ",".join(f"{c['user_vc_id']}:{VC_EFFECT_PATTERN_BASE + c['rarity']}"
+                                        for c in res["nv_cards"])
+        out[GACHA_TAG] = [node]
+        # Refresh the balances / held-ticket count alongside the result, so the client's currency display
+        # updates without a separate user-state request (the result reply carries no LhVz6aD2).
+        if State.player:
+            out.update(State.player.currency_groups())
+            if res.get('bonus_awards') or res.get('reward_awards'):
+                out.update(State.player.groups())
+            _gacha_player_refresh(out)
+            # The detail scene returns straight from the result screen. Refresh
+            # its step state in this reply, without requiring a new GachaEntry.
+            if banner.get('steps') or banner.get('boxes'):
+                banners = all_banners()
+                if os.environ.get('EXVIUS_SUMMON_ARCHIVE') == '1':
+                    from gacha_archive import visible_banners
+                    banners = visible_banners(State.player, banners)
+                refreshed = gacha_groups(banners)
+                out[GACHA_DETAIL_TAG] = refreshed[GACHA_DETAIL_TAG]
+                out[GACHA_SCHEDULE_TAG] = refreshed[GACHA_SCHEDULE_TAG]
+                out[GACHA_STEP_INFO_TAG] = State.player.gacha_step_rows(banners)
+                out[GACHA_USER_INFO_TAG] = State.player.gacha_user_rows(banners)
+                for tag in ('z79fCYip', '05GvszcZ'):
+                    if tag in refreshed:
+                        out[tag] = refreshed[tag]
+        step_note = f" step {res['step'] + 1}" if banner.get("steps") else ""
+        print(f"    gacha: BANNER {res['banner_id']}{step_note} x{res['repeats']} -> {node['UJz5QED2']} "
+              f"(pattern {node['zoU5J3Kq']}, ticket {res.get('ticket_id')}, "
+              f"roster {len(State.player.data['roster'])}, stepNow {State.player.gacha_step(banner) + 1})",
+              flush=True)
+        return out
+    if req.get("X1IuZnj2") not in (None, "", 0, "0"):
+        _note('gacha: unknown requested banner; no award')
+        return decline()
+    master_id, rarity = gacha_tutorial_award()
+    res = State.player.tutorial_gacha(master_id, rarity)
+    rows = spec.get(GACHA_TAG)
+    node = dict(rows[0]) if isinstance(rows, list) and rows and isinstance(rows[0], dict) else {}
+    node["3HriTp6B"] = res["unit_id"]
+    node["UJz5QED2"] = _award_str(res)
+    node["zoU5J3Kq"] = str(res["pattern_id"])
+    node["oY0vAuE9"] = "1"        # possibleCnt: >0 so the multi/box path is not errored (see above)
+    out[GACHA_TAG] = [node]
+    _gacha_player_refresh(out)
+    print(f"    gacha: awarded {res['unit_id']} (granted rarity {res['granted_rarity']}, pattern "
+          f"{res['pattern_id']}) -> roster now {len(State.player.data['roster'])} unit(s)", flush=True)
+    return out
+
+
+def custom_target_name(player) -> str:
+    if not player:
+        return "Select in Drop Rates (Locked)"
+    pool_ids = list(player.data.get("custom_stepup_pool") or [])
+    names = [unit_name(uid) or f"Unit {uid}" for uid in pool_ids if unit_name(uid) or uid]
+    if not names:
+        return "Select in Drop Rates (Locked)"
+    elif len(names) == 1:
+        return names[0]
+    elif len(names) == 2:
+        return f"{names[0]}, {names[1]}"
+    else:
+        return f"{names[0]} + {len(names) - 1} more"
+
+
+def custom_banner_explanation(player) -> str:
+    if not player:
+        return ""
+    pool_ids = list(player.data.get("custom_stepup_pool") or [])
+    if not pool_ids:
+        return "Locked: Tap 'Drop Rates' to pick your featured Neo Vision and 5★ characters to unlock summoning."
+    return ""

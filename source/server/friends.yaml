@@ -1,0 +1,6 @@
+# friends.yaml - WHO YOUR COMPANION CAN BE.
+#
+# By default, companions are populated dynamically from the player's own Companion Settings
+# (special party 7). Leave this list empty so fresh saves start with an empty companion list.
+
+friends: []

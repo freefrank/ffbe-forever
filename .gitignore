@@ -1,0 +1,9 @@
+.DS_Store
+*.apk
+*.apk.idsig
+*.keystore
+*.jks
+scratch/
+__pycache__/
+*.pyc
+custom_settings.json.bak
