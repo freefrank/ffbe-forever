@@ -1024,6 +1024,25 @@ def story_beast_stats(esper_id) -> tuple[int, int]:
     return STORY_BEAST_STATS.get(str(int(esper_id)), STORY_BEAST_DEFAULT)
 
 
+# Story CHARACTER joins: mission id -> (root unit id, every id of that unit's own series). Retail has the
+# server add the character to the roster when the beat clears; no shipped table carries the grant, so it is
+# authored here. Ownership is judged by the story series' OWN ids ONLY -- a different unit that merely shares
+# the first name (Dark Fina, White Witch Fina, ...) is another series and must never suppress the join.
+# Fina joins after Lechios Hills - Bandit's Hideout (operator, 2026-11-10; confirmed missing on a save that had
+# cleared 1120701-1120704). Nichol/Lid/Sakura/Jake are NOT listed: their joining beats are not established.
+STORY_UNIT_JOINS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "1120704": ("100000302", tuple(f"10000030{n}" for n in range(2, 8))),
+    # Lid / Nichol / Jake / Sakura: the area's final story mission (operator named the town beats, 2026-11-10;
+    # mission ids from the SP-challenge rows "Clear <name>" -> `15:<mission>`). Rarity/level are unconfirmed.
+    "1220505": ("100000503", tuple(f"10000050{n}" for n in range(3, 8))),   # Lid: Galebreak - Beast in the Storm
+    "1320905": ("100000403", tuple(f"10000040{n}" for n in range(3, 8))),   # Nichol: Water Shrine - Will of the Ferocious
+    "1420606": ("100000703", tuple(f"10000070{n}" for n in range(3, 8))),   # Jake: Invincible Interior - Conclusion
+    "1510506": ("100000603", tuple(f"10000060{n}" for n in range(3, 8))),   # Sakura: Magic Library - Showdown of Destiny
+}
+#: Level a story character joins at (Fina: 2-star, level 20 in retail -- operator, 2026-11-10).
+STORY_JOIN_LEVEL = {"100000302": 20}
+
+
 def story_beast_for_mission(mission_id, rarity=1) -> int | None:
     """The ESPER a story beat grants, DERIVED from the beat's own switch list -- never hand-listed.
 
@@ -2300,6 +2319,11 @@ class PlayerState:
                 for stype, bit in _main_story_clear_switches(mid).values():
                     if bit not in ps.switches.get(stype, ()):
                         ps.grant_switch(stype, bit)
+            # Repair saves that cleared a story-join beat before the join existed (Fina, 2026-11-10).
+            for mid in ps.data['progress']['cleared_missions']:
+                joined = ps.grant_story_unit_join(mid)
+                if joined:
+                    print(f"state: repaired story join for cleared mission {mid}: granted unit {joined}", flush=True)
         if overlay:
             ps.apply_overlay(overlay)
         for path_, value in (sets or []):
@@ -4237,6 +4261,20 @@ class PlayerState:
             self.grant_switch(pos[0], pos[1])
             granted.append(sid)
         return ",".join(granted) if granted else None
+
+    def grant_story_unit_join(self, mission_id) -> str | None:
+        """Grant the story character that joins at `mission_id`, once. Returns the granted master id, or
+        None (no join at this beat, already owned, unknown id, or `frozen`). Idempotent."""
+        join = STORY_UNIT_JOINS.get(str(mission_id))
+        if join is None:
+            return None
+        root, series = join
+        if any(str(u.get("master_id")) in series for u in self.data.get("roster") or []):
+            return None
+        unit = self.grant_unit(root)
+        if unit and STORY_JOIN_LEVEL.get(root, 1) > 1:
+            unit = self.set_unit_level(unit["instance_id"], STORY_JOIN_LEVEL[root]) or unit
+        return str(unit["master_id"]) if unit else None
 
     def mark_challenge_cleared(self, mission_id, challenge_id) -> bool:
         """Record a challenge in the CUMULATIVE cleared set only -- the set the client derives a

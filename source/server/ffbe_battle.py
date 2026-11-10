@@ -1470,6 +1470,10 @@ def grant_cleared_mission(spec, mid: str | None, plaintext: str | None = None):
             score_quest_action('46')
             State.state_dirty = True
             print(f"    beast: mission {mid} cleared -> awakened esper {awakening} to R{next_rarity}", flush=True)
+    joined = State.player.grant_story_unit_join(mid)
+    if joined:
+        State.state_dirty = True
+        print(f"    unit: mission {mid} cleared -> story character {joined} joined the roster", flush=True)
     first_clear = grant_first_clear_reward(State.player, mid)
     if first_clear is None:
         # No first-clear field to read (or already claimed): the hardcoded Chamber table stays as a
