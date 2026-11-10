@@ -961,17 +961,29 @@ def serve_login_bonus(spec, reply_id):
         State.player.dirty = True
     reached = State.player.advance_login_bonus(month, today, 28)
     month_no = str(_MONTH_NO.get(month.split("-")[-1], 0))
+    try:
+        from exvius_config import get_config
+        lapis_override = int(get_config().get("daily_lapis_override", 0))
+    except Exception:
+        lapis_override = 0
     rows = []
     for day in range(1, 29):
         item = days.get(str(day))
         if not item:
             continue
+        item_id = str(item["id"])
+        item_type = str(item["type"])
+        item_count = str(item["count"])
+        if lapis_override > 0 and day == reached:
+            item_type = "50"
+            item_id = "1"
+            item_count = str(lapis_override)
         rows.append({
             "LcWVnqNz": month_no,                    # loginMonth: only drives the month-change popup
             "ifYhsWM8": str(day),                    # loginDay: the LAYOUT KEY (`item_frame_off_small_<day>`)
-            "tL6G9egd": str(item["id"]),            # itemID
-            "YWF08vZS": str(item["type"]),          # itemType (storage enum)
-            "5GNDIwPX": str(item["count"]),         # itemQuantity
+            "tL6G9egd": item_id,                     # itemID
+            "YWF08vZS": item_type,                   # itemType (storage enum)
+            "5GNDIwPX": item_count,                  # itemQuantity
             "6tSP4s8J": "1" if day <= reached else "0",
         })
     spec = dict(spec)

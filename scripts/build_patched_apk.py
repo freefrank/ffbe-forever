@@ -154,6 +154,14 @@ def patch_apk(out_apk_path: str, include_bonus: bool = False, branch: str = "mai
         data_paths_bytes = f.read()
     with open("source/server/season.py", "rb") as f:
         season_bytes = f.read()
+    with open("source/server/exvius_config.py", "rb") as f:
+        exvius_config_bytes = f.read()
+    with open("source/server/settings_ui.py", "rb") as f:
+        settings_ui_bytes = f.read()
+    custom_settings_bytes = b"{}"
+    if os.path.exists("source/server/custom_settings.json"):
+        with open("source/server/custom_settings.json", "rb") as f:
+            custom_settings_bytes = f.read()
     with open("source/server/ffbe_state.py", "rb") as f:
         ffbe_state_content = f.read().decode("utf-8")
         
@@ -346,6 +354,18 @@ def patch_apk(out_apk_path: str, include_bonus: bool = False, branch: str = "mai
                 info = zipfile.ZipInfo("global_bundles.json")
                 info.compress_type = zipfile.ZIP_DEFLATED
                 azout.writestr(info, global_bundles_bytes)
+            if "exvius_config.py" not in existing_names and "exvius_config.pyc" not in existing_names:
+                info = zipfile.ZipInfo("exvius_config.py")
+                info.compress_type = zipfile.ZIP_DEFLATED
+                azout.writestr(info, exvius_config_bytes)
+            if "settings_ui.py" not in existing_names and "settings_ui.pyc" not in existing_names:
+                info = zipfile.ZipInfo("settings_ui.py")
+                info.compress_type = zipfile.ZIP_DEFLATED
+                azout.writestr(info, settings_ui_bytes)
+            if "custom_settings.json" not in existing_names:
+                info = zipfile.ZipInfo("custom_settings.json")
+                info.compress_type = zipfile.ZIP_DEFLATED
+                azout.writestr(info, custom_settings_bytes)
             edition_bytes = json.dumps({"edition": "bonus" if include_bonus else "standard", "starter_bonus": include_bonus}).encode("utf-8")
             info = zipfile.ZipInfo("edition.json")
             info.compress_type = zipfile.ZIP_DEFLATED
@@ -525,6 +545,7 @@ if __name__ == "__main__":
 
     # Targets map to: (out_apk_path, include_bonus, branch, modern_home)
     build_targets = {
+        "forever":          ("release/FFBE-Forever.apk", False, "main", False),
         "standard-classic": ("release/exvius-offline-v0.1.24-standard-classic.apk", False, "main", False),
         "standard-modern":  ("release/exvius-offline-v0.1.24-standard-modern.apk", False, "main", True),
         "bonus-classic":    ("release/exvius-offline-v0.1.24-bonus-classic.apk", True, "main", False),

@@ -59,6 +59,11 @@ class LocalGame:
             raise RuntimeError('Existing game initialization failed: ' + str(result))
         self.server = capture_server
         self.__class__._active = (root, slot)
+        try:
+            from exvius_config import start_background_dashboard_server
+            start_background_dashboard_server(port=8080)
+        except Exception:
+            pass
 
     def request(self, method, path, body=b'', headers=None):
         if method not in {'GET', 'HEAD', 'POST'}:

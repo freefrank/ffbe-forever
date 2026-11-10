@@ -187,8 +187,14 @@ def _begin(name, f, row, op, extra=None):
     helper = _helper(op)
     State.player.settle_nrg()
     rank = State.player.data["rank"]
-    _need(int(rank["nrg"]) >= cost, "insufficient stamina")
-    rank["nrg"] -= cost
+    try:
+        from exvius_config import get_config
+        infinite_nrg = get_config().get("stamina_infinite", False)
+    except Exception:
+        infinite_nrg = False
+    if not infinite_nrg:
+        _need(int(rank["nrg"]) >= cost, "insufficient stamina")
+        rank["nrg"] -= cost
     family = {'1': 'clsm', '2': 'event', '6': 'equip_grow', '50': 'tfa'}.get(str(row['CQN15Hgr']))
     if family and int(row.get('B6kyCQ9M', 0)):
         _need(State.player.spend_orbs(family, int(row['B6kyCQ9M'])), 'insufficient mission orbs')

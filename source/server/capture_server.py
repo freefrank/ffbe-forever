@@ -438,6 +438,10 @@ class Handler(BaseHTTPRequestHandler):
     # the CDN handler was first added above (it was dead code, and a CDN fetch was logged as an action call).
     def do_POST(self):
         with STATE_LOCK:
+            if self.path == '/api/config':
+                return self._handle_api_config_update()
+            if self.path == '/api/mailbox/send':
+                return self._handle_api_mailbox_send()
             if self.path == '/__exvius/new-game':
                 return self._offline_menu(reset=True)
             if '/actionSymbol/' in self.path:
@@ -448,10 +452,80 @@ class Handler(BaseHTTPRequestHandler):
                 self._cdn_fetch()
 
     def do_GET(self):
+        clean_path = self.path.split('?')[0].rstrip('/') or '/'
+        if clean_path in ('/', '/settings', '/dashboard'):
+            return self._serve_settings_html()
+        if clean_path == '/api/config':
+            return self._serve_api_config()
         if self.path == '/__exvius/status':
             with STATE_LOCK:
                 return self._offline_menu()
         self._cdn_fetch()
+
+    def _serve_settings_html(self):
+        try:
+            from settings_ui import get_settings_html
+            content = get_settings_html().encode('utf-8')
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html; charset=utf-8')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Content-Length', str(len(content)))
+            self.end_headers()
+            self.wfile.write(content)
+        except Exception as exc:
+            self.send_error(500, str(exc))
+
+    def _serve_api_config(self):
+        try:
+            from exvius_config import get_config, get_banner_progression_status
+            data = json.dumps({
+                "config": get_config(),
+                "progression": get_banner_progression_status()
+            }).encode('utf-8')
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json; charset=utf-8')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        except Exception as exc:
+            self.send_error(500, str(exc))
+
+    def _handle_api_config_update(self):
+        try:
+            from exvius_config import save_config
+            length = int(self.headers.get('Content-Length', '0'))
+            body = json.loads(self.rfile.read(length))
+            saved = save_config(body)
+            data = json.dumps({"success": True, "config": saved}).encode('utf-8')
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json; charset=utf-8')
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        except Exception as exc:
+            self.send_error(400, str(exc))
+
+    def _handle_api_mailbox_send(self):
+        try:
+            from exvius_config import send_mailbox_gift
+            length = int(self.headers.get('Content-Length', '0'))
+            body = json.loads(self.rfile.read(length))
+            title = body.get("title", "FFBE-Forever Reward")
+            message = body.get("message", "Custom grant from dashboard")
+            raw_items = body.get("items", [])
+            items = []
+            for it in raw_items:
+                items.append((int(it.get("type", 50)), int(it.get("id", 1)), int(it.get("count", 1))))
+            ok = send_mailbox_gift(title, message, items)
+            data = json.dumps({"success": ok}).encode('utf-8')
+            self.send_response(200 if ok else 400)
+            self.send_header('Content-Type', 'application/json; charset=utf-8')
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        except Exception as exc:
+            self.send_error(400, str(exc))
 
     def _offline_menu(self, reset=False):
         code = 200

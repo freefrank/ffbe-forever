@@ -153,6 +153,11 @@ def start(writable_root, data_root=None):
         os.environ['CDN_OVERLAY'] = str(native_files)
     from local_game import LocalGame
     game = LocalGame(root)
+    try:
+        from exvius_config import start_background_dashboard_server
+        start_background_dashboard_server(port=8080)
+    except Exception as exc:
+        print(f"dashboard server error: {exc}", flush=True)
     if (native_files / 'mst').is_dir() and (native_files / 'common_lang').is_dir():
         game.server.State.cdn_root = str(native_files)
         # Index the native cache where the original Android game stores images.
@@ -247,6 +252,8 @@ def title_action(game, action):
             if getattr(server.State, 'player', None):
                 server.State.player.save(server.st.STATE_FILE, force=True)
             result = {'status': 'saved', 'path': server.st.STATE_FILE}
+        elif action == 'get_state_file':
+            result = {'status': 'ok', 'path': server.st.STATE_FILE}
         else:
             raise ValueError('Unknown title action: ' + str(action))
     return json.dumps(result)

@@ -389,6 +389,21 @@ def all_banners() -> list:
         if nv_rateups and b.get("steps") and len(b["steps"]) >= 6:
             b["steps"][5]["guarantee"]["any_of"] = nv_rateups
         by_id["9900001"] = b
+    # Check FFBE-Forever historical progression override
+    try:
+        from exvius_config import get_banner_progression_status, get_config
+        cfg = get_config()
+        mode = cfg.get("banner_progression_mode", "auto_days")
+        if mode in ("auto_days", "manual"):
+            prog = get_banner_progression_status()
+            active_ids = {str(b["id"]) for b in prog["active_banners"]}
+            prog_banners = [by_id[bid] for bid in active_ids if bid in by_id]
+            std_banners = [b for b in standard_banners() if b.get("name") in ("Standard Summon", "Rare Summon")]
+            res = prog_banners + [b for b in std_banners if str(b["id"]) not in active_ids]
+            return [with_global_buttons(b) for b in res]
+    except Exception as exc:
+        print(f"exvius_gacha: progression override fallback: {exc}", flush=True)
+
     # Archive identity merging shows a replacement and its calendar alias once.
     # Keep both IDs resolvable for requests already issued by an older client.
     only = gacha_only_ids()
@@ -426,6 +441,7 @@ def all_banners() -> list:
             _note(f"gacha standard: serving {len(added)} standard banner(s) "
                   f"({len(std_banners)} available, {len(fams)} families) on top of {len(result)}")
         result = result + added
+
     return [with_global_buttons(b) for b in result]
 _GOLD_MAX = 11
 def _gold_button(cost: dict, draws) -> str:

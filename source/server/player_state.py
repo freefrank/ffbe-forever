@@ -3013,9 +3013,18 @@ class PlayerState:
     def add_currency(self, kind: str, amount: int) -> int:
         if not self._mutate():
             return self.currencies.get(kind, 0)
-        self.currencies[kind] = self.currencies.get(kind, 0) + int(amount)
-        if int(amount) > 0 and kind in ('gil', 'friend_point'):
-            self.record_archive({'TOTAL_GIL_GET' if kind == 'gil' else 'TOTAL_FRIEND_POINT': int(amount)})
+        actual_amount = int(amount)
+        if actual_amount > 0 and kind in ('lapis_free', 'lapis_paid'):
+            try:
+                from exvius_config import get_config
+                mult = float(get_config().get("lapis_multiplier", 1.0))
+                if mult > 0 and mult != 1.0:
+                    actual_amount = max(1, int(round(actual_amount * mult)))
+            except Exception:
+                pass
+        self.currencies[kind] = self.currencies.get(kind, 0) + actual_amount
+        if int(actual_amount) > 0 and kind in ('gil', 'friend_point'):
+            self.record_archive({'TOTAL_GIL_GET' if kind == 'gil' else 'TOTAL_FRIEND_POINT': int(actual_amount)})
         return self.currencies[kind]
 
     def spend_currency(self, kind: str, amount: int) -> bool:
@@ -4814,6 +4823,13 @@ class PlayerState:
         rank = self.data["rank"]
         current = max(0, int(rank.get("nrg", 0) or 0))
         cap = nrg_cap(rank.get("level", 1))
+        try:
+            from exvius_config import get_config
+            if get_config().get("stamina_infinite", False):
+                rank["nrg"] = max(current, cap)
+                return rank["nrg"]
+        except Exception:
+            pass
         if current >= cap or not REGEN_SECONDS or self.mode == "frozen":
             return current
         anchor_text = rank.get("nrg_regen_anchor_utc")

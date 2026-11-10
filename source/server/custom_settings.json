@@ -1,0 +1,12 @@
+{
+  "stamina_infinite": false,
+  "lapis_multiplier": 1.0,
+  "daily_lapis_override": 250,
+  "banner_progression_mode": "auto_days",
+  "days_per_banner": 7,
+  "start_date": "2026-11-09",
+  "manual_banner_index": 0,
+  "vision_cards_enabled": false,
+  "vortex_month1_only": true,
+  "announcements_enabled": true
+}
