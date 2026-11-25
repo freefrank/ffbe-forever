@@ -32,6 +32,25 @@ rewrites those English files on the phone, and every change can be undone:
 - Server-side names in the dashboard and in logs. The server's logic matches English names, so its tables are not changed.
 - `P_GS_ACTIVE_LANGUAGES` stays `en`. The client keeps using its English file paths.
 
+## Building the APK
+
+The released FFBE-Forever APK carries newer server code than this repository's `main`, so the
+language option is grafted onto a released APK instead of rebuilding from source:
+
+```
+python scripts/build_language_apk.py --base FFBE-Forever.apk --out out/FFBE-Forever-language.apk \
+    --zipalign <build-tools>/zipalign --apksigner <build-tools>/apksigner --keystore signing.jks
+```
+
+It adds `exvius_language.py`, `client_manifest.py` and the archive index to `assets/chaquopy/app.imy`.
+It also adds two route hooks to the APK's `capture_server.py`, the start-up hook to `android_game.py`
+and a dashboard link to `settings_ui.py`, then aligns and signs the APK. Set `KEYSTORE_PASSWORD` in the
+environment. The GitHub Actions workflow `build-language-apk.yml` does the same with the
+`KEYSTORE_BASE64` and `KEYSTORE_PASSWORD` secrets, and publishes a release.
+
+The APK is signed with your own key, not the official one. Android will not install it over the
+official app: uninstall that first (back up your save). The game data then downloads again.
+
 ## For maintainers
 
 - `source/server/exvius_language.py` holds the merge, the CPK patch, apply and revert, the start-up repair and the `/api/language` handler.

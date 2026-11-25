@@ -29,6 +29,24 @@
 - 控制面板和日志里由服务端显示的名称。服务端逻辑按英文名匹配，所以不改服务端的表。
 - `P_GS_ACTIVE_LANGUAGES` 保持 `en`，客户端继续使用英文路径。
 
+## 构建 APK
+
+已发布的 FFBE-Forever APK 里的服务端代码比本仓库 `main` 新，所以不从源码重建，而是把语言功能加到已发布的 APK 上：
+
+```
+python scripts/build_language_apk.py --base FFBE-Forever.apk --out out/FFBE-Forever-language.apk \
+    --zipalign <build-tools>/zipalign --apksigner <build-tools>/apksigner --keystore signing.jks
+```
+
+脚本会做这些事：
+- 往 `assets/chaquopy/app.imy` 里加入 `exvius_language.py`、`client_manifest.py` 和存档索引；
+- 在 APK 自带的 `capture_server.py` 里加两条路由，在 `android_game.py` 里加启动钩子，在 `settings_ui.py` 里加控制面板入口；
+- 对齐并签名。
+
+签名前要先在环境变量里设置 `KEYSTORE_PASSWORD`。GitHub Actions 工作流 `build-language-apk.yml` 做同样的事，用 `KEYSTORE_BASE64` 和 `KEYSTORE_PASSWORD` 两个 secret，并发布 release。
+
+APK 用你自己的密钥签名，不是官方签名，Android 不允许直接覆盖安装官方版。要先卸载官方版（先备份存档），卸载后游戏数据需要重新下载。
+
 ## 维护说明
 
 - `source/server/exvius_language.py`：合并、CPK 修改、应用和还原、启动修复，以及 `/api/language` 接口。

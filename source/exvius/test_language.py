@@ -17,7 +17,8 @@ import unittest
 PROJECT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PROJECT / 'source/server'))
 import exvius_language as language
-from ffbe_crypto import aes_ecb_encrypt, cbc_encrypt, key16
+from exvius_language import aes_ecb_encrypt   # ffbe_crypto's, or the module's fallback on older bundles
+from ffbe_crypto import cbc_encrypt, key16
 
 KEY = 'TestKey1'
 TOKEN = 'AbCdEf12'
@@ -302,9 +303,9 @@ class ManagerTests(unittest.TestCase):
 
 
 class FakeHandler:
-    def __init__(self, command, body=b'', address='127.0.0.1'):
+    def __init__(self, command, body=b'', address='127.0.0.1', path='/api/language'):
         import io
-        self.command, self.client_address = command, (address, 1)
+        self.command, self.client_address, self.path = command, (address, 1), path
         self.headers = {'Content-Length': str(len(body))}
         self.rfile, self.wfile = io.BytesIO(body), io.BytesIO()
         self.code = None
@@ -325,6 +326,12 @@ class FakeHandler:
 class HttpTests(unittest.TestCase):
     def tearDown(self):
         language.MANAGER = None
+
+    def test_page(self):
+        handler = FakeHandler('GET', path='/language')
+        language.handle_http(handler)
+        self.assertEqual(handler.code, 200)
+        self.assertIn(b'/api/language', handler.wfile.getvalue())
 
     def test_status_and_errors(self):
         language.MANAGER = None

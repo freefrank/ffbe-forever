@@ -1,0 +1,87 @@
+name: Build language APK
+
+# Grafts the in-game language option onto a released FFBE-Forever APK and signs it with this
+# repository's key (secrets KEYSTORE_BASE64 and KEYSTORE_PASSWORD). See docs/LANGUAGES.md.
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_url:
+        description: Released APK to build on
+        default: https://gitlab.com/api/v4/projects/clbng28%2Fffbe-forever/packages/generic/ffbe-forever/0.1.15-beta/FFBE-Forever.apk
+      base_name:
+        description: Label of that release
+        default: FFBE-Forever 0.1.15-beta
+  push:
+    branches: [main]
+    paths:
+      - source/server/exvius_language.py
+      - source/server/client_manifest.py
+      - source/server/content/language_archive_index.json
+      - scripts/build_language_apk.py
+      - .github/workflows/build-language-apk.yml
+
+permissions:
+  contents: write
+
+env:
+  BASE_URL: ${{ inputs.base_url || 'https://gitlab.com/api/v4/projects/clbng28%2Fffbe-forever/packages/generic/ffbe-forever/0.1.15-beta/FFBE-Forever.apk' }}
+  BASE_NAME: ${{ inputs.base_name || 'FFBE-Forever 0.1.15-beta' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Unit tests
+        run: |
+          pip install cryptography
+          mkdir -p source/build/android
+          cd source/exvius && python -m unittest test_language -v
+
+      - name: Download base APK
+        run: |
+          curl -fsSL -o base.apk "$BASE_URL"
+          echo "BASE_SHA256=$(sha256sum base.apk | cut -d' ' -f1)" >> "$GITHUB_ENV"
+          ls -l base.apk
+
+      - name: Build and sign
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          test -n "$KEYSTORE_BASE64" || { echo "Add the KEYSTORE_BASE64 and KEYSTORE_PASSWORD secrets."; exit 1; }
+          echo "$KEYSTORE_BASE64" | base64 -d > signing.jks
+          TOOLS="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          echo "build-tools: $TOOLS"
+          python scripts/build_language_apk.py --base base.apk --out out/FFBE-Forever-language.apk \
+            --zipalign "$TOOLS/zipalign" --apksigner "$TOOLS/apksigner" --keystore signing.jks
+          rm signing.jks
+          sha256sum out/FFBE-Forever-language.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FFBE-Forever-language
+          path: out/FFBE-Forever-language.apk
+
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="language-build-${GITHUB_RUN_NUMBER}"
+          SHA=$(sha256sum out/FFBE-Forever-language.apk | cut -d' ' -f1)
+          cat > notes.md <<EOF
+          Language option grafted onto **${BASE_NAME}** (base sha256 \`${BASE_SHA256}\`), commit ${GITHUB_SHA::7}.
+
+          - APK sha256: \`${SHA}\`
+          - Signed with this repository's key, not the official one: uninstall the official app first
+            (back up your save), then install this APK. Game data downloads again after a reinstall.
+          - Open http://localhost:8080/language (or the Game Language card on the dashboard), pick a language,
+            press Apply, then restart the game.
+          EOF
+          gh release create "$TAG" out/FFBE-Forever-language.apk --title "Language APK #${GITHUB_RUN_NUMBER}" --notes-file notes.md

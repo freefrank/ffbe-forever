@@ -1050,8 +1050,109 @@ def boot(native_root, work_root) -> LanguageManager | None:
     return MANAGER
 
 
+PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Game Language / 遊戲語言</title>
+<style>
+  body { font-family: -apple-system, Roboto, "Segoe UI", sans-serif; background: #0e1117; color: #f1f5f9;
+         padding: 16px; line-height: 1.5; margin: 0; }
+  .card { max-width: 600px; margin: 0 auto; background: #181d27; border: 1px solid #2b3548; border-radius: 12px; padding: 16px; }
+  h1 { font-size: 18px; color: #60a5fa; margin: 0 0 12px; }
+  .muted { font-size: 12px; color: #94a3b8; }
+  select, button { width: 100%; font-size: 15px; border-radius: 8px; padding: 10px 12px; margin-top: 10px; }
+  select { background: #0f172a; color: #f1f5f9; border: 1px solid #2b3548; }
+  button { background: #3b82f6; color: white; border: none; font-weight: 600; }
+  button.secondary { background: #334155; }
+  button:disabled { opacity: .5; }
+  .bar { background: #1e293b; border-radius: 4px; height: 6px; margin-top: 6px; }
+  .bar div { background: #3b82f6; height: 6px; border-radius: 4px; width: 0%; }
+  a { color: #93c5fd; }
+</style></head><body>
+<div class="card">
+  <h1>Game Language / 遊戲語言 <span id="active" class="muted"></span></h1>
+  <select id="lang"></select>
+  <p class="muted">Text, names, battle dialogue and story use the Global client's official translations,
+    downloaded once from the public FFBE content archive on archive.org (about 0.5 GB per language).
+    <b>Restart the game right after a change.</b> Text added by this project stays English.<br>
+    遊戲文字、名稱、戰鬥對話與劇情使用國際服官方譯文，首次會從 archive.org 公開存檔下載（每種語言約 0.5 GB）。
+    <b>切換後請立即重新啟動遊戲。</b>本專案自行新增的文字仍為英文。</p>
+  <div id="progress" style="display:none"><div id="ptext" class="muted"></div><div class="bar"><div id="pbar"></div></div></div>
+  <p id="result" class="muted"></p>
+  <button id="apply" onclick="act({action: 'set', language: sel().value})">Apply / 套用</button>
+  <button id="cancel" class="secondary" style="display:none" onclick="act({action: 'cancel'})">Cancel / 取消</button>
+  <button id="remove" class="secondary" onclick="removeData()">Delete downloaded language data / 刪除語言資料</button>
+  <p class="muted"><a href="/">&larr; Dashboard</a></p>
+</div>
+<script>
+const PHASES = {starting: 'Starting', text: 'Text tables', images: 'Images', apply: 'Applying',
+                story: 'Story scenes', revert: 'Restoring English', 'revert-story': 'Restoring English story'};
+let timer = null;
+const $ = id => document.getElementById(id);
+const sel = () => $('lang');
+function render(s) {
+  if (!s.available) {
+    $('result').textContent = s.reason || s.error || 'Unavailable.';
+    ['apply', 'remove', 'lang'].forEach(id => $(id).disabled = true);
+    return;
+  }
+  if (!sel().options.length) {
+    s.languages.forEach(l => { const o = document.createElement('option'); o.value = l.code; o.textContent = l.label; sel().appendChild(o); });
+    sel().value = s.active;
+  }
+  const label = (s.languages.find(l => l.code === s.active) || {}).label || s.active;
+  $('active').textContent = '(' + label + ')';
+  const p = s.progress || {};
+  $('progress').style.display = s.busy ? 'block' : 'none';
+  if (s.busy) {
+    $('ptext').textContent = (PHASES[p.phase] || p.phase) + (p.total ? ` ${p.done} / ${p.total}` : '') + (p.item ? ' · ' + p.item : '');
+    $('pbar').style.width = (p.total ? Math.round(100 * p.done / p.total) : 0) + '%';
+  }
+  let r = '';
+  if (p.phase === 'done') {
+    r = 'Done. Restart the game now. / 完成，請重新啟動遊戲。';
+    if (p.download_errors) r += ` ${p.download_errors} downloads failed; press Apply again. / 部分下載失敗，請再按一次套用。`;
+  } else if (p.phase === 'error') r = 'Failed / 失敗: ' + p.error;
+  else if (p.phase === 'cancelled') r = 'Cancelled. / 已取消。';
+  if (!s.busy && s.active !== 'en') {
+    r += ` ${s.applied_files} files, ${s.story_packs} story packs.`;
+    if (s.stale) r += ` ${s.stale} files changed meanwhile; press Apply again.`;
+  }
+  $('result').textContent = r.trim();
+  $('apply').disabled = $('remove').disabled = s.busy;
+  $('cancel').style.display = s.busy ? 'block' : 'none';
+  clearTimeout(timer);
+  if (s.busy) timer = setTimeout(load, 1500);
+}
+async function load() {
+  try { render(await (await fetch('/api/language')).json()); }
+  catch (e) { $('result').textContent = 'Status unavailable: ' + e; }
+}
+async function act(payload) {
+  const data = await (await fetch('/api/language', {method: 'POST', headers: {'Content-Type': 'application/json'},
+                                                     body: JSON.stringify(payload)})).json();
+  if (data.error) alert(data.error); else render(data);
+}
+function removeData() {
+  if (sel().value === 'en') return alert('Pick the language whose data you want to delete.');
+  if (confirm('Delete the downloaded data for this language? / 刪除此語言的下載資料？')) act({action: 'remove', language: sel().value});
+}
+load();
+</script></body></html>
+"""
+
+
 def handle_http(handler) -> None:
-    """GET/POST /api/language for the dashboard."""
+    """GET /language (the page), GET/POST /api/language (status and actions)."""
+    if handler.command == 'GET' and handler.path.split('?')[0].rstrip('/') == '/language':
+        data = PAGE.encode('utf-8')
+        handler.send_response(200)
+        handler.send_header('Content-Type', 'text/html; charset=utf-8')
+        handler.send_header('Cache-Control', 'no-store')
+        handler.send_header('Content-Length', str(len(data)))
+        handler.end_headers()
+        handler.wfile.write(data)
+        return
     code = 200
     try:
         if handler.client_address[0] not in ('127.0.0.1', '::1'):

@@ -459,7 +459,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._serve_settings_html()
         if clean_path == '/api/config':
             return self._serve_api_config()
-        if clean_path == '/api/language':
+        if clean_path in ('/language', '/api/language'):
             return __import__('exvius_language').handle_http(self)
         if self.path == '/__exvius/status':
             with STATE_LOCK:

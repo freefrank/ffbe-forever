@@ -120,26 +120,11 @@ def get_settings_html() -> str:
     <div class="badge">Classic Progression & Server Controls</div>
   </header>
 
-  <!-- Game Language -->
-  <div class="card" id="language_card">
-    <h2>Game Language / 遊戲語言 <span id="lang_active" style="font-size:12px; color:var(--subtext)"></span></h2>
-    <select id="lang_select"></select>
-    <div class="desc" style="margin-top:0">
-      Text, item names and story use the Global client's official translations, downloaded once from the
-      public FFBE content archive on archive.org (about 0.5 GB per language).
-      Restart the game after a change. Text added by this project stays English.
-    </div>
-    <div class="banner-box" id="lang_progress_box" style="display:none">
-      <div class="banner-meta" id="lang_progress"></div>
-      <div style="background:#1e293b; border-radius:4px; height:6px; margin-top:6px;">
-        <div id="lang_bar" style="background:var(--accent); height:6px; border-radius:4px; width:0%"></div>
-      </div>
-    </div>
-    <div class="banner-meta" id="lang_result" style="margin-bottom:8px"></div>
-    <button onclick="setLanguage()" id="lang_apply">Apply Language</button>
-    <button class="secondary" onclick="languageAction({action: 'cancel'})" id="lang_cancel" style="display:none">Cancel</button>
-    <button class="secondary" onclick="removeLanguage()" id="lang_remove">Delete Downloaded Language Data</button>
-  </div>
+  <!-- FFBE-Forever language option -->
+  <a href="/language" style="display:block; text-decoration:none; color:inherit; background:#181d27; border:1px solid #2b3548; border-radius:12px; padding:14px 16px; margin-bottom:16px;">
+    <b style="color:#60a5fa">Game Language / 遊戲語言 &rarr;</b>
+    <div style="font-size:12px; color:#94a3b8">English, 繁體中文, 한국어, Français, Deutsch, Español, ภาษาไทย, Bahasa Indonesia</div>
+  </a>
 
   <!-- Gameplay Mechanics -->
   <div class="card">
@@ -337,89 +322,7 @@ function showToast(msg) {
 document.getElementById('banner_mode').addEventListener('change', saveMainSettings);
 document.getElementById('stamina_toggle').addEventListener('change', saveMainSettings);
 
-// ---- Game language ----
-const PHASES = {starting: 'Starting', text: 'Text tables', images: 'Images', apply: 'Applying',
-                story: 'Story scenes', revert: 'Restoring English', 'revert-story': 'Restoring English story'};
-let langTimer = null;
-let langStatus = null;
-
-function renderLanguage(s) {
-  langStatus = s;
-  const card = document.getElementById('language_card');
-  if (!s.available) {
-    document.getElementById('lang_result').textContent = s.reason || s.error || 'Unavailable here.';
-    ['lang_apply', 'lang_remove', 'lang_select'].forEach(id => document.getElementById(id).disabled = true);
-    return;
-  }
-  const sel = document.getElementById('lang_select');
-  if (!sel.options.length) {
-    s.languages.forEach(l => { const o = document.createElement('option'); o.value = l.code; o.textContent = l.label; sel.appendChild(o); });
-    sel.value = s.active;
-  }
-  const label = (s.languages.find(l => l.code === s.active) || {}).label || s.active;
-  document.getElementById('lang_active').textContent = '(current: ' + label + ')';
-  const p = s.progress || {};
-  const box = document.getElementById('lang_progress_box');
-  box.style.display = s.busy ? 'block' : 'none';
-  if (s.busy) {
-    const pct = p.total ? Math.round(100 * p.done / p.total) : 0;
-    document.getElementById('lang_progress').textContent = (PHASES[p.phase] || p.phase) +
-      (p.total ? ` ${p.done} / ${p.total}` : '') + (p.item ? ' · ' + p.item : '');
-    document.getElementById('lang_bar').style.width = pct + '%';
-  }
-  let result = '';
-  if (p.phase === 'done') {
-    result = 'Done. Restart the game to see it.';
-    if (p.download_errors) result += ` ${p.download_errors} downloads failed; press Apply again to retry.`;
-  } else if (p.phase === 'error') {
-    result = 'Failed: ' + p.error;
-  } else if (p.phase === 'cancelled') {
-    result = 'Cancelled.';
-  }
-  if (!s.busy && s.active !== 'en') {
-    result += ` ${s.applied_files} files and ${s.story_packs} story packs translated.`;
-    if (s.stale) result += ` ${s.stale} files changed after preparing; press Apply again.`;
-  }
-  document.getElementById('lang_result').textContent = result.trim();
-  document.getElementById('lang_apply').disabled = s.busy;
-  document.getElementById('lang_remove').disabled = s.busy;
-  document.getElementById('lang_cancel').style.display = s.busy ? 'block' : 'none';
-  clearTimeout(langTimer);
-  if (s.busy) langTimer = setTimeout(loadLanguage, 1500);
-}
-
-async function loadLanguage() {
-  try {
-    const res = await fetch('/api/language');
-    renderLanguage(await res.json());
-  } catch(e) {
-    document.getElementById('lang_result').textContent = 'Language status unavailable: ' + e;
-  }
-}
-
-async function languageAction(payload) {
-  const res = await fetch('/api/language', {
-    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)
-  });
-  const data = await res.json();
-  if (data.error) alert(data.error);
-  else renderLanguage(data);
-}
-
-function setLanguage() {
-  languageAction({action: 'set', language: document.getElementById('lang_select').value});
-}
-
-function removeLanguage() {
-  const code = document.getElementById('lang_select').value;
-  if (code === 'en') return alert('Pick the language whose data you want to delete.');
-  if (confirm('Delete the downloaded data for this language? It can be downloaded again.')) {
-    languageAction({action: 'remove', language: code});
-  }
-}
-
 loadStatus();
-loadLanguage();
 </script>
 </body>
 </html>
