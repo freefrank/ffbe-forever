@@ -1,0 +1,39 @@
+# 游戏语言选项
+
+[English](LANGUAGES.md)
+
+控制面板（`http://localhost:8080`）上有一个 **Game Language / 遊戲語言** 卡片。可以在英文和原版国际服的其他语言之间切换：繁體中文、한국어、Français、Deutsch、Español、ภาษาไทย、Bahasa Indonesia。
+
+## 原理
+
+国际服客户端始终读取英文文件，并显示第一列文本。选择语言后，手机上的英文文件会被改写成目标语言，所有改动都可以还原：
+
+| 内容 | 来源 | 手机上的改动 |
+| --- | --- | --- |
+| 菜单、兵员、道具、技能、任务名称和说明、战斗对话（`localized_texts/en/*.dat`） | archive.org 上公开的[停服 CDN 存档](https://archive.org/details/ffbe-eos-contentserver-archive)中该语言的官方文本表 | 按行合并进手机上的表。存档里该行的英文和手机上的英文一致时才翻译，本项目新增或改写的文本保持英文。 |
+| 带文字的图片（`en/sd/*.cpk`） | 存档中该语言的图片包 | 只替换未改动的官方英文图片包，本项目修复或新增的保留原样。 |
+| 剧情（`common_lang/sd/*.cpk`） | 手机上已有：每个 `*_sg.txt` 剧本都带 8 种语言 | 把所选语言列复制到英文列，再把 TOC 条目指向改写后的文件。原始 TOC 会保存下来。 |
+
+- **下载量**：每种语言约 0.5 GB。繁体中文是 114 MB 文本表加 167 个图片包。
+- **下载来源**：直接从 archive.org 逐个下载，不连接其他地方。
+- **重启**：切换后要重启游戏，客户端启动时才载入文本。
+- **切回英文**：切回 English 会原样恢复原始文件。原文件是移走保存，不是复制。
+- **数据更新**：数据更新覆盖了已翻译的文件时，保留新的英文文件，下次启动时在后台重新翻译。
+- **删除数据**：「Delete Downloaded Language Data」可以删除不再使用的语言数据。
+
+## 仍是英文的部分
+
+- 官方表里没有的文本，比如本项目自己的活动、卡池和提示。
+- 从 Memorial 补回的剧情，这些包里只有英文。
+- APK 内少量启动文字（`assets/localized_texts/*/0ThfQQWd.csv`）。
+- 控制面板和日志里由服务端显示的名称。服务端逻辑按英文名匹配，所以不改服务端的表。
+- `P_GS_ACTIVE_LANGUAGES` 保持 `en`，客户端继续使用英文路径。
+
+## 维护说明
+
+- `source/server/exvius_language.py`：合并、CPK 修改、应用和还原、启动修复，以及 `/api/language` 接口。
+- `source/server/content/language_archive_index.json`：用到的存档文件清单，用 `python source/exvius/build_language_index.py` 重新生成。
+- 文本表密钥在手机上从已安装的 `libgame.so` 读取，它和原版完全相同（`client_manifest.py`）。
+- `source/exvius/test_language.py`：用合成数据测试合并、CPK 修改和应用/还原的往返。
+- 做法参考了 [ffbe-offline-localization](https://github.com/S0524/ffbe-offline-localization)（GPL-3.0）：文本表行写成 `key^译文^译文`，剧情文件追加后改写 TOC。这里的代码是独立实现。
+- 尚未在真机上验证：手机端读取密钥、下载速度，以及第一次完整切换。

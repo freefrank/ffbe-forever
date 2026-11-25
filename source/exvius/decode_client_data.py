@@ -9,73 +9,16 @@ import base64
 import hashlib
 import json
 from pathlib import Path
-import re
-import struct
 import sys
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
+import client_manifest as _client_manifest
 from ffbe_crypto import aes_ecb_decrypt, cbc_decrypt, key16
 
 APK_HASH = '955deacfbe4b3d0cd04e2947eb005e310915ba98132d71216626bfb3554ad246'
-TRIPLET = re.compile(rb'(F_[A-Z0-9_]+)\x00([A-Za-z0-9]{8})\x00([A-Za-z0-9]{8})\x00')
-
-
-def getter_manifest(native):
-    """Resolve the client's literal-returning ARM64 getters, without executing them.
-
-    This is the archived GetDataKeys method adapted to the pinned ARM64 client.
-    Only the observed ADRP x0 / ADD x0 / RET form is accepted.
-    """
-    section_offset = struct.unpack_from('<Q', native, 40)[0]
-    section_size, section_count = struct.unpack_from('<HH', native, 58)
-    sections = [struct.unpack_from('<IIQQQQIIQQ', native, section_offset + i * section_size)
-                for i in range(section_count)]
-
-    def file_offset(address):
-        for section in sections:
-            if section[3] <= address < section[3] + section[5] and section[1] != 8:
-                return section[4] + address - section[3]
-        raise ValueError('Unmapped client address.')
-
-    def string_getter(address):
-        pos = file_offset(address)
-        adrp, add, ret = struct.unpack_from('<III', native, pos)
-        if adrp & 0x9f00001f != 0x90000000 or add & 0xffc003ff != 0x91000000 or ret != 0xd65f03c0:
-            raise ValueError('Not a literal-returning ARM64 getter.')
-        immediate = ((adrp >> 5) & 0x7ffff) << 2 | (adrp >> 29) & 3
-        if immediate & (1 << 20):
-            immediate -= 1 << 21
-        target = (address & ~0xfff) + (immediate << 12) + ((add >> 10) & 0xfff)
-        pos = file_offset(target)
-        end = native.index(0, pos, pos + 200)
-        return native[pos:end].decode('ascii')
-
-    groups = {}
-    for section in sections:
-        if section[1] != 11:
-            continue
-        strings = sections[section[6]]
-        pool = native[strings[4]:strings[4] + strings[5]]
-        for pos in range(section[4], section[4] + section[5], section[9]):
-            name_offset, info, other, index, address, size = struct.unpack_from('<IBBHQQ', native, pos)
-            name = pool[name_offset:pool.index(0, name_offset)].decode('ascii')
-            match = re.fullmatch(r'(_ZN.+)(10getMstName|14getMstFileName|13getMstFileKey)Ev', name)
-            if not match or not index:
-                continue
-            try:
-                value = string_getter(address)
-            except (ValueError, UnicodeError):
-                continue
-            groups.setdefault(match[1], {})[match[2]] = value
-    result = {}
-    for group in groups.values():
-        if len(group) != 3:
-            continue
-        name, token, key = (group[n] for n in ('10getMstName', '14getMstFileName', '13getMstFileKey'))
-        if re.fullmatch(r'F_[A-Z0-9_]+', name) and all(re.fullmatch(r'[A-Za-z0-9]{8}', v) for v in (token, key)):
-            result[token] = {'table': name, 'token': token, 'key': key}
-    return result
+TRIPLET = _client_manifest.TRIPLET
+getter_manifest = _client_manifest.getter_manifest
 
 
 def client_manifest(apk):
@@ -84,29 +27,7 @@ def client_manifest(apk):
         raise ValueError('Decoder requires the verified original Global v9.0.0 client.')
     with zipfile.ZipFile(apk) as z:
         native = z.read('lib/arm64-v8a/libgame.so')
-    by_token = {}
-    for match in TRIPLET.finditer(native):
-        name, token, key = (v.decode('ascii') for v in match.groups())
-        value = {'table': name, 'token': token, 'key': key}
-        if token in by_token and by_token[token] != value:
-            raise ValueError('Conflicting client manifest token: ' + token)
-        by_token[token] = value
-    for token, value in getter_manifest(native).items():
-        if token in by_token and by_token[token] != value:
-            raise ValueError('Getter and literal triplet disagree for ' + token)
-        by_token[token] = value
-    # These two generic text lists have no individual literal-returning getter.
-    # Their archived BraveHaxvius mapping is corroborated by the exact table name
-    # and adjacent filename/key bytes in this pinned GL9 binary.
-    for name, token, key in (
-        ('F_TEXT_ANALYTICS_ITEMS', '8e6PGb3p', '7nyO4pC9'),
-        ('F_TEXT_TEXT_EN', '0ThfQQWd', 's9E34w78'),
-    ):
-        if name.encode() + b'\0' not in native or (token + '\0' + key + '\0').encode() not in native:
-            raise ValueError('Generic text mapping is not corroborated by this client.')
-        by_token[token] = {'table': name, 'token': token, 'key': key}
-    return by_token
-
+    return _client_manifest.native_manifest(native)
 
 def json_record(raw):
     # The wire and the master files can each carry two PKCS7 layers. Validate

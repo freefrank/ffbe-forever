@@ -437,6 +437,8 @@ class Handler(BaseHTTPRequestHandler):
     # `def do_GET` is silently overwritten by a later `do_GET = _handle` — which is exactly what happened when
     # the CDN handler was first added above (it was dead code, and a CDN fetch was logged as an action call).
     def do_POST(self):
+        if self.path == '/api/language':   # FFBE-Forever language option; never holds the game lock
+            return __import__('exvius_language').handle_http(self)
         with STATE_LOCK:
             if self.path == '/api/config':
                 return self._handle_api_config_update()
@@ -457,6 +459,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._serve_settings_html()
         if clean_path == '/api/config':
             return self._serve_api_config()
+        if clean_path == '/api/language':
+            return __import__('exvius_language').handle_http(self)
         if self.path == '/__exvius/status':
             with STATE_LOCK:
                 return self._offline_menu()

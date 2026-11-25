@@ -1,0 +1,1000 @@
+"""exvius_language.py — FFBE-Forever in-game language option.
+
+The Global client always reads the English paths (`localized_texts/en`, `en/sd`) and shows the
+first text column. A language is therefore applied by putting that language into those English
+files on the device, reversibly:
+
+* **Text tables** (`localized_texts/en/Ver<N>_<token>.dat`): the matching retail table of the chosen
+  language is downloaded from the public end-of-service CDN archive on archive.org, and merged into
+  the table the device actually has, key by key. A row is translated only when the archive's own
+  English for that key equals the device's English, so rows this project added or reworded stay
+  English. Rows are written as `key^<text>^<text>` (every cell), the shape proven on devices by the
+  ffbe-offline-localization guide (S0524, GPL-3.0), whose approach this follows.
+* **Images with text** (`en/sd/...cpk`): an untouched retail English pack (same name and size as the
+  archive's English copy) is replaced by the archive's pack for the language. Repaired or added
+  packs are kept.
+* **Story scripts** (`common_lang/sd/...cpk`): every `*_sg.txt` member already carries all eight
+  Global languages (`id^EN^ZH^KO^FR^DE^ES^TH^ID`). The chosen column is copied into the first one, and
+  the rewritten member is appended to the pack with its TOC entry repointed, again as in S0524. The
+  original TOC bytes and length are journaled, so English is restored exactly.
+
+Nothing is fetched from or uploaded to anywhere but archive.org. English originals are moved aside
+(not copied) and moved back; prepared files are hard-linked into place where the filesystem allows.
+The server's own text tables (`text_decoded`) are not changed: server logic matches English names.
+The client loads text when it starts, so a change shows after the game is restarted.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import struct
+import threading
+import time
+import traceback
+import urllib.parse
+import urllib.request
+
+from ffbe_crypto import aes_ecb_decrypt, aes_ecb_encrypt, cbc_decrypt, cbc_encrypt, key16
+
+HERE = Path(__file__).resolve().parent
+INDEX_FILE = HERE / 'content' / 'language_archive_index.json'
+
+# `column` is the cell of a story `_sg.txt` row after its id (EN, ZH, KO, FR, DE, ES, TH, ID).
+LANGUAGES = {
+    'en': {'label': 'English'},
+    'zh-Hant': {'label': '繁體中文', 'archive': 'zh', 'column': 1},
+    'ko': {'label': '한국어', 'archive': 'ko', 'column': 2},
+    'fr': {'label': 'Français', 'archive': 'fr', 'column': 3},
+    'de': {'label': 'Deutsch', 'archive': 'de', 'column': 4},
+    'es': {'label': 'Español', 'archive': 'es', 'column': 5},
+    'th': {'label': 'ภาษาไทย', 'archive': 'th', 'column': 6},
+    'id': {'label': 'Bahasa Indonesia', 'archive': 'id', 'column': 7},
+}
+TEXT_FILE = re.compile(r'^Ver(\d+)_([A-Za-z0-9]{8})\.dat$')
+VERSIONED = re.compile(r'^Ver(\d+)_(.+)$')
+KANA = re.compile('[ぁ-ゖァ-ヺ]')
+USER_AGENT = 'FFBE-Forever-language/1'
+
+
+# ---------------------------------------------------------------- text tables ----------------------------------
+
+def _strip_pads(raw: bytes) -> tuple[bytes, int]:
+    layers = 0
+    while layers < 2 and raw:
+        pad = raw[-1]
+        if not 1 <= pad <= 16 or raw[-pad:] != bytes([pad]) * pad:
+            break
+        raw = raw[:-pad]
+        layers += 1
+    return raw, layers
+
+
+def _add_pads(body: bytes, layers: int) -> bytes:
+    for _ in range(layers):
+        pad = 16 - len(body) % 16
+        body += bytes([pad]) * pad
+    return body
+
+
+def _valid_rows(text: str) -> bool:
+    for line in text.splitlines():
+        if line and not line.lstrip().startswith('{'):
+            parts = line.split('^')
+            if len(parts) < 2 or not parts[0] or '\x00' in line:
+                return False
+    return True
+
+
+def decode_table(raw: bytes, key: str) -> tuple[str, list]:
+    """(mode, [(line, layers, text)]) for a localized-text `.dat`; exactly one mode must validate."""
+    k = key16(key)
+    lines = [line for line in raw.decode('ascii').splitlines() if line.strip()]
+    if not lines:
+        raise ValueError('Empty localized-text table.')
+    found = []
+    for mode in ('cbc', 'ecb'):
+        try:
+            records = []
+            for line in lines:
+                plain = (cbc_decrypt(k, line) if mode == 'cbc'
+                         else aes_ecb_decrypt(k, base64.b64decode(line, validate=True)))
+                body, layers = _strip_pads(plain)
+                text = body.decode('utf-8')
+                if not _valid_rows(text):
+                    raise ValueError('not a localized-text record')
+                records.append((line, layers, text))
+            found.append((mode, records))
+        except (ValueError, UnicodeError, RuntimeError):
+            continue
+    if len(found) != 1:
+        raise ValueError('Expected exactly one fully validated decoding mode.')
+    return found[0]
+
+
+def encode_line(mode: str, key: str, text: str, layers: int) -> str:
+    k = key16(key)
+    body = _add_pads(text.encode('utf-8'), layers)
+    if mode == 'cbc':
+        return cbc_encrypt(k, body)
+    if len(body) % 16:
+        body = _add_pads(body, 1)
+    return base64.b64encode(aes_ecb_encrypt(k, body)).decode('ascii')
+
+
+def _norm(text: str) -> str:
+    return ' '.join(text.split())
+
+
+def _json_row(line: str):
+    """(row id, object) for a JSON-object row such as F_TEXT_BATTLE_SCRIPT, else None."""
+    if not line.lstrip().startswith('{'):
+        return None
+    try:
+        value = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(value, dict) or not value:
+        return None
+    first = next(iter(value))
+    return f'{first}={value[first]}', value
+
+
+def table_translations(raw: bytes, key: str) -> dict:
+    """{text key: (archive English, translated text)} from a retail table of another language.
+
+    JSON-object rows are keyed `('json', '<first field>=<value>', field)` for each `EN^LANG` field.
+    """
+    _, records = decode_table(raw, key)
+    out = {}
+    for _, _, text in records:
+        for line in text.splitlines():
+            row = _json_row(line)
+            if row is not None:
+                for field, value in row[1].items():
+                    cells = value.split('^') if isinstance(value, str) else []
+                    if len(cells) >= 2 and cells[1].strip():
+                        out[('json', row[0], field)] = (cells[0], cells[1])
+                continue
+            parts = line.split('^')
+            if len(parts) >= 3 and parts[2].strip():
+                out[parts[0]] = (parts[1], parts[2])
+    return out
+
+
+def _merge_json(body: str, translations: dict, stats: dict) -> str:
+    row = _json_row(body)
+    if row is None:
+        return body
+    row_id, value = row
+    changed = False
+    for field, current in value.items():
+        cells = current.split('^') if isinstance(current, str) else []
+        if len(cells) < 2:
+            continue
+        stats['rows'] += 1
+        found = translations.get(('json', row_id, field))
+        if found is None:
+            stats['missing'] += 1
+        elif _norm(found[0]) != _norm(cells[0]):
+            stats['reworded'] += 1
+        else:
+            stats['translated'] += 1
+            new = '^'.join([found[1]] * len(cells))
+            if new != current:
+                value[field], changed = new, True
+    return json.dumps(value, ensure_ascii=False, separators=(',', ':')) if changed else body
+
+
+def merge_table(base: bytes, translations: dict, key: str) -> tuple[bytes, dict]:
+    """Translate the device's table where the archive row has the same English; keep everything else."""
+    mode, records = decode_table(base, key)
+    stats = {'rows': 0, 'translated': 0, 'missing': 0, 'reworded': 0}
+    lines_out = []
+    for line, layers, text in records:
+        rows = []
+        changed = False
+        for row in text.splitlines(keepends=True):
+            body = row.rstrip('\r\n')
+            ending = row[len(body):]
+            parts = body.split('^')
+            if body.lstrip().startswith('{'):
+                new = _merge_json(body, translations, stats)
+                if new != body:
+                    body, changed = new, True
+            elif len(parts) >= 2 and parts[0]:
+                stats['rows'] += 1
+                found = translations.get(parts[0])
+                if found is None:
+                    stats['missing'] += 1
+                elif _norm(found[0]) != _norm(parts[1]):
+                    stats['reworded'] += 1
+                else:
+                    stats['translated'] += 1
+                    new = '^'.join([parts[0]] + [found[1]] * (len(parts) - 1))
+                    if new != body:
+                        body, changed = new, True
+            rows.append(body + ending)
+        lines_out.append(encode_line(mode, key, ''.join(rows), layers) if changed else line)
+    newline = '\r\n' if b'\r\n' in base else '\n'
+    out = newline.join(lines_out) + (newline if base.endswith((b'\n', b'\r')) else '')
+    return out.encode('ascii'), stats
+
+
+# ---------------------------------------------------------------- CPK story packs ------------------------------
+
+_SIZES = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 8, 7: 8, 8: 4, 9: 8, 10: 4, 11: 8}
+_INTS = {0: '>B', 1: '>b', 2: '>H', 3: '>h', 4: '>I', 5: '>i', 6: '>Q', 7: '>q'}
+
+
+def _xor_utf(data: bytes) -> bytes:
+    mask, out = 0x655F, bytearray(len(data))
+    for i, value in enumerate(data):
+        out[i] = value ^ (mask & 0xFF)
+        mask = (mask * 0x4115) & 0xFFFF
+    return bytes(out)
+
+
+class UtfTable:
+    """A CRI `@UTF` table, enough to read rows and rewrite fixed-width integer fields in place."""
+
+    def __init__(self, stored: bytes):
+        self.encrypted = stored[:4] != b'@UTF'
+        self.data = bytearray(_xor_utf(stored) if self.encrypted else stored)
+        if self.data[:4] != b'@UTF':
+            raise ValueError('Not a CRI @UTF table.')
+        rows_off, self.strings, _, _ = struct.unpack('>IIII', self.data[8:24])
+        columns, self.row_length, count = struct.unpack('>HHI', self.data[24:32])
+        self.strings += 8
+        self.columns, pos = [], 32
+        for _ in range(columns):
+            flag = self.data[pos]
+            name = self._string(struct.unpack('>I', self.data[pos + 1:pos + 5])[0])
+            pos += 5
+            storage, kind = flag & 0xF0, flag & 0x0F
+            constant = None
+            if storage == 0x30:
+                constant = pos
+                pos += _SIZES[kind]
+            self.columns.append((name, storage, kind, constant))
+        self.rows = []
+        for index in range(count):
+            pos = 8 + rows_off + index * self.row_length
+            row = {}
+            for name, storage, kind, constant in self.columns:
+                if storage == 0x50:
+                    row[name] = (pos, kind)
+                    pos += _SIZES[kind]
+                elif storage == 0x30:
+                    row[name] = (constant, kind)
+            self.rows.append(row)
+
+    def _string(self, offset: int) -> str:
+        start = self.strings + offset
+        return self.data[start:self.data.index(0, start)].decode('utf-8', 'replace')
+
+    def get(self, row: dict, name: str):
+        if name not in row:
+            return None
+        pos, kind = row[name]
+        if kind == 10:
+            return self._string(struct.unpack('>I', self.data[pos:pos + 4])[0])
+        if kind in _INTS:
+            return struct.unpack(_INTS[kind], self.data[pos:pos + _SIZES[kind]])[0]
+        return None
+
+    def set(self, row: dict, name: str, value: int):
+        pos, kind = row[name]
+        if kind not in _INTS:
+            raise ValueError('Not an integer column: ' + name)
+        self.data[pos:pos + _SIZES[kind]] = struct.pack(_INTS[kind], value)
+
+    def stored(self) -> bytes:
+        return _xor_utf(bytes(self.data)) if self.encrypted else bytes(self.data)
+
+
+def crilayla_decompress(data: bytes) -> bytes:
+    """Decompress a CRILAYLA block (plain data is returned unchanged)."""
+    if data[:8] != b'CRILAYLA':
+        return data
+    size, compressed = struct.unpack('<II', data[8:16])
+    out = bytearray(0x100 + size)
+    out[:0x100] = data[16 + compressed:16 + compressed + 0x100]
+    pos_in, pos_out = 16 + compressed - 1, 0x100 + size - 1
+    pool = left = 0
+
+    def bits(count):
+        nonlocal pos_in, pool, left
+        value = 0
+        while count:
+            if not left:
+                pool, left = data[pos_in], 8
+                pos_in -= 1
+            take = min(count, left)
+            value = (value << take) | ((pool >> (left - take)) & ((1 << take) - 1))
+            left -= take
+            count -= take
+        return value
+
+    while pos_out >= 0x100:
+        if not bits(1):
+            out[pos_out] = bits(8)
+            pos_out -= 1
+            continue
+        back = bits(13) + 3
+        length = 3
+        for width in (2, 3, 5, 8):
+            step = bits(width)
+            length += step
+            if step != (1 << width) - 1:
+                break
+        else:
+            while True:
+                step = bits(8)
+                length += step
+                if step != 255:
+                    break
+        for _ in range(length):
+            out[pos_out] = out[pos_out + back]
+            pos_out -= 1
+    return bytes(out)
+
+
+def _chunk(stream, offset: int, magic: bytes) -> tuple[int, bytes]:
+    stream.seek(offset)
+    head = stream.read(16)
+    if head[:4] != magic:
+        raise ValueError('Missing CPK chunk ' + magic.decode())
+    size = struct.unpack('<Q', head[8:16])[0]
+    return offset + 16, stream.read(size)
+
+
+def read_cpk(stream):
+    """(header row values, toc table, toc data offset, stored toc bytes, content base offset)."""
+    _, stored = _chunk(stream, 0, b'CPK ')
+    header = UtfTable(stored)
+    row = header.rows[0]
+    toc = header.get(row, 'TocOffset')
+    if not toc:
+        return None
+    content = header.get(row, 'ContentOffset') or toc
+    align = header.get(row, 'Align') or 1
+    toc_pos, toc_stored = _chunk(stream, toc, b'TOC ')
+    return {'align': align, 'table': UtfTable(toc_stored), 'toc_pos': toc_pos,
+            'toc_stored': toc_stored, 'base': min(toc, content)}
+
+
+def sg_members(info) -> list:
+    table = info['table']
+    return [row for row in table.rows if str(table.get(row, 'FileName') or '').endswith('_sg.txt')]
+
+
+def localize_sg(data: bytes, column: int) -> bytes | None:
+    """Copy the chosen language cell into the first (English) cell of every row that has one."""
+    text = data.decode('utf-8')
+    out, changed = [], False
+    for row in text.splitlines(keepends=True):
+        body = row.rstrip('\r\n')
+        parts = body.split('^')
+        if len(parts) > column + 1:
+            value = parts[column + 1]
+            if value.strip() and value != parts[1] and not KANA.search(value):
+                parts[1] = value
+                body, changed = '^'.join(parts), True
+        out.append(body + row[len(row.rstrip('\r\n')):])
+    return ''.join(out).encode('utf-8') if changed else None
+
+
+def patch_cpk(path: Path, column: int, journal_path: Path, code: str) -> bool:
+    """Append localized `_sg.txt` members and repoint the TOC. Journals before touching the file."""
+    with open(path, 'r+b') as stream:
+        info = read_cpk(stream)
+        if info is None:
+            return False
+        members = sg_members(info)
+        if not members:
+            return False
+        table = info['table']
+        size = os.fstat(stream.fileno()).st_size
+        blob = bytearray()
+        align = max(16, int(info['align']))
+        for row in members:
+            offset, length = table.get(row, 'FileOffset'), table.get(row, 'FileSize')
+            stream.seek(info['base'] + offset)
+            data = crilayla_decompress(stream.read(length))
+            new = localize_sg(data, column)
+            if new is None:
+                continue
+            start = size + len(blob)
+            pad = (-start) % align
+            blob += b'\0' * pad
+            table.set(row, 'FileOffset', size + len(blob) - info['base'])
+            table.set(row, 'FileSize', len(new))
+            table.set(row, 'ExtractSize', len(new))
+            blob += new
+        if not blob:
+            return False
+        new_toc = table.stored()
+        if len(new_toc) != len(info['toc_stored']):
+            raise ValueError('TOC size changed.')
+        _write_json(journal_path, {
+            'code': code, 'size': size, 'toc_pos': info['toc_pos'],
+            'toc': base64.b64encode(info['toc_stored']).decode('ascii'),
+            'new_toc': hashlib.sha256(new_toc).hexdigest(), 'done': False})
+        stream.seek(size)
+        stream.write(blob)
+        stream.flush()
+        os.fsync(stream.fileno())
+        stream.seek(info['toc_pos'])
+        stream.write(new_toc)
+        stream.flush()
+        os.fsync(stream.fileno())
+    st = path.stat()
+    journal = _read_json(journal_path)
+    journal.update(done=True, stat=[st.st_size, st.st_mtime_ns])
+    _write_json(journal_path, journal)
+    return True
+
+
+def restore_cpk(path: Path, journal: dict) -> bool:
+    """Put the original TOC back and cut the appended members. False if the file is not ours."""
+    if not path.exists():
+        return False
+    original = base64.b64decode(journal['toc'])
+    with open(path, 'r+b') as stream:
+        stream.seek(journal['toc_pos'])
+        current = stream.read(len(original))
+        if current != original:
+            if hashlib.sha256(current).hexdigest() != journal['new_toc']:
+                return False
+            stream.seek(journal['toc_pos'])
+            stream.write(original)
+        stream.truncate(journal['size'])
+        stream.flush()
+        os.fsync(stream.fileno())
+    return True
+
+
+# ---------------------------------------------------------------- helpers --------------------------------------
+
+def _read_json(path: Path, default=None):
+    try:
+        return json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return {} if default is None else default
+
+
+def _write_json(path: Path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(path.name + '.tmp')
+    with open(temp, 'w', encoding='utf-8') as stream:
+        json.dump(value, stream, ensure_ascii=False, separators=(',', ':'))
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temp, path)
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, 'rb') as stream:
+        for block in iter(lambda: stream.read(1 << 20), b''):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _stat(path: Path):
+    st = path.stat()
+    return [st.st_size, st.st_mtime_ns]
+
+
+def _device_libgame() -> bytes:
+    override = os.environ.get('FFBE_LIBGAME')
+    if override:
+        return Path(override).read_bytes()
+    from java import jclass  # Chaquopy, on the device only
+    info = jclass('com.exvius.local.LocalGameBridge').context.getApplicationInfo()
+    library = Path(str(info.nativeLibraryDir)) / 'libgame.so'
+    if library.is_file():
+        return library.read_bytes()
+    import zipfile
+    with zipfile.ZipFile(str(info.sourceDir)) as archive:
+        return archive.read('lib/arm64-v8a/libgame.so')
+
+
+def device_text_keys() -> dict[str, str]:
+    from client_manifest import native_manifest
+    return {token: row['key'] for token, row in native_manifest(_device_libgame()).items()
+            if row['table'].startswith('F_TEXT')}
+
+
+def archive_fetch(index: dict, relative: str, target: Path, size: int | None = None):
+    """Download one archive member to `target` (atomic), checking its listed size."""
+    source = index['source']
+    url = source['url'] + urllib.parse.quote(source['prefix'] + relative, safe='')
+    temp = target.with_name(target.name + '.part')
+    target.parent.mkdir(parents=True, exist_ok=True)
+    error = None
+    for attempt in range(3):
+        try:
+            request = urllib.request.Request(url, headers={'User-Agent': USER_AGENT})
+            with urllib.request.urlopen(request, timeout=120) as response, open(temp, 'wb') as stream:
+                shutil.copyfileobj(response, stream, 1 << 20)
+            if size is not None and temp.stat().st_size != size:
+                raise OSError(f'size {temp.stat().st_size} != {size}')
+            os.replace(temp, target)
+            return
+        except OSError as exc:
+            error = exc
+            time.sleep(2 * (attempt + 1))
+    temp.unlink(missing_ok=True)
+    raise OSError(f'download failed for {relative}: {error}')
+
+
+class Cancelled(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- the manager ----------------------------------
+
+class LanguageManager:
+    """Prepares, applies and reverts one language over the device's English files."""
+
+    def __init__(self, native_root, work_root, keys=None, fetch=archive_fetch, index=None):
+        self.native = Path(native_root)
+        self.work = Path(work_root) / 'lang'
+        self.state_file = self.work / 'state.json'
+        self.backup = self.work / 'backup'
+        self.cpk_journal = self.work / 'cpk'
+        self._keys = keys
+        self._fetch = fetch
+        self._index = index
+        self.lock = threading.RLock()
+        self.thread = None
+        self.cancel = False
+        self.progress = {'phase': 'idle'}
+        self.state = _read_json(self.state_file) or {}
+        self.state.setdefault('active', None)
+        self.state.setdefault('prepared', {})
+        self.state.setdefault('applied', {})
+        self.state.setdefault('stale', [])
+
+    # -- data --------------------------------------------------------------
+    def index(self) -> dict:
+        if self._index is None:
+            self._index = json.loads(INDEX_FILE.read_text(encoding='utf-8'))
+        return self._index
+
+    def keys(self) -> dict[str, str]:
+        if self._keys is None:
+            cached = self.work / 'text_keys.json'
+            keys = _read_json(cached)
+            if not keys:
+                keys = device_text_keys()
+                _write_json(cached, keys)
+            self._keys = keys
+        return self._keys
+
+    def save(self):
+        with self.lock:
+            _write_json(self.state_file, self.state)
+
+    def prepared_dir(self, code: str) -> Path:
+        return self.work / code / 'files'
+
+    def base_path(self, rel: str) -> Path:
+        """The English original: aside in the backup while a language is applied."""
+        return self.backup / rel if rel in self.state['applied'] else self.native / rel
+
+    def _step(self, **values):
+        if self.cancel:
+            raise Cancelled()
+        self.progress.update(values)
+
+    # -- prepare -----------------------------------------------------------
+    def prepare(self, code: str):
+        spec = LANGUAGES[code]
+        archive = spec['archive']
+        index = self.index()
+        prepared = self.state['prepared'].setdefault(code, {'files': {}, 'stats': {}})
+        files = prepared['files']
+        out = self.prepared_dir(code)
+        stats = {'text_tables': 0, 'rows_translated': 0, 'rows_kept_missing': 0, 'rows_kept_reworded': 0,
+                 'text_no_key': 0, 'images': 0, 'images_kept': 0, 'download_errors': 0}
+        seen = set()
+
+        text_dir = self.native / 'localized_texts' / 'en'
+        tables = sorted(p.name for p in text_dir.glob('Ver*_*.dat') if TEXT_FILE.match(p.name)) \
+            if text_dir.is_dir() else []
+        backup_text = self.backup / 'localized_texts' / 'en'
+        if backup_text.is_dir():
+            tables = sorted(set(tables) | {p.name for p in backup_text.glob('Ver*_*.dat') if TEXT_FILE.match(p.name)})
+        keys = self.keys() if tables else {}
+        translations = {}
+        for number, name in enumerate(tables, 1):
+            self._step(phase='text', done=number, total=len(tables), item=name)
+            rel = 'localized_texts/en/' + name
+            token = TEXT_FILE.match(name)[2]
+            source = index['text'][archive].get(token)
+            base = self.base_path(rel)
+            if source is None or not base.is_file():
+                continue
+            if token not in keys:
+                stats['text_no_key'] += 1
+                continue
+            seen.add(rel)
+            current = _stat(base)
+            entry = files.get(rel)
+            if rel in self.state['applied'] or (entry and entry['base'][:2] == current and (out / rel).is_file()):
+                stats['text_tables'] += 1
+                continue
+            cache = self.work / 'cache' / archive / source[0]
+            if not cache.is_file() or cache.stat().st_size != source[1]:
+                try:
+                    self._fetch(index, f'localized_texts/{archive}/{source[0]}', cache, source[1])
+                except OSError as exc:
+                    print(f'language: {exc}', flush=True)
+                    stats['download_errors'] += 1
+                    continue
+            if token not in translations:
+                translations = {token: table_translations(cache.read_bytes(), keys[token])}
+            merged, table_stats = merge_table(base.read_bytes(), translations[token], keys[token])
+            stats['rows_translated'] += table_stats['translated']
+            stats['rows_kept_missing'] += table_stats['missing']
+            stats['rows_kept_reworded'] += table_stats['reworded']
+            if not table_stats['translated']:
+                files.pop(rel, None)
+                continue
+            target = out / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.with_name(target.name + '.tmp').write_bytes(merged)
+            os.replace(target.with_name(target.name + '.tmp'), target)
+            files[rel] = {'kind': 'text', 'base': current + [_sha256(base)], 'out': _sha256(target)}
+            stats['text_tables'] += 1
+
+        images = []
+        for root in (self.native / 'en' / 'sd', self.backup / 'en' / 'sd'):
+            if root.is_dir():
+                images += [p.relative_to(root).as_posix() for p in root.rglob('*')
+                           if p.is_file() and not p.name.endswith(('.installing', '.tmp', '.part'))]
+        images = sorted(set(images))
+        for number, inner in enumerate(images, 1):
+            self._step(phase='images', done=number, total=len(images), item=inner)
+            rel = 'en/sd/' + inner
+            base = self.base_path(rel)
+            if not base.is_file():
+                continue
+            current = _stat(base)
+            if index['en_sd'].get(inner) != current[0]:
+                stats['images_kept'] += 1
+                continue
+            directory, _, name = inner.rpartition('/')
+            match = VERSIONED.match(name)
+            source = index['sd'][archive].get(directory + '/' + (match[2] if match else name))
+            if source is None:
+                continue
+            seen.add(rel)
+            entry = files.get(rel)
+            target = out / rel
+            if rel in self.state['applied'] or (entry and entry['base'][:2] == current and target.is_file()):
+                stats['images'] += 1
+                continue
+            try:
+                self._fetch(index, f'{archive}/sd/{source[0]}', target, source[1])
+            except OSError as exc:
+                print(f'language: {exc}', flush=True)
+                stats['download_errors'] += 1
+                continue
+            files[rel] = {'kind': 'image', 'base': current + [_sha256(base)], 'out': _sha256(target)}
+            stats['images'] += 1
+            if number % 50 == 0:
+                self.save()
+
+        for rel in [r for r in files if r not in seen]:
+            if rel not in self.state['applied']:
+                (out / rel).unlink(missing_ok=True)
+                del files[rel]
+        prepared['stats'] = stats
+        prepared['when'] = int(time.time())
+        self.save()
+        return stats
+
+    # -- apply / revert files ---------------------------------------------
+    def _ours(self, rel: str, record: dict) -> bool:
+        target = self.native / rel
+        if not target.exists():
+            return False
+        if record.get('mode') == 'link':
+            prepared = self.prepared_dir(record['code']) / rel
+            return prepared.exists() and os.path.samefile(target, prepared)
+        return _stat(target) == record.get('stat')
+
+    def _apply_file(self, code: str, rel: str, entry: dict) -> str:
+        applied = self.state['applied']
+        target = self.native / rel
+        prepared = self.prepared_dir(code) / rel
+        if rel in applied:
+            if applied[rel]['code'] == code and self._ours(rel, applied[rel]):
+                return 'applied'
+            self._release(rel)
+        if not target.is_file() or not prepared.is_file():
+            return 'missing'
+        if _stat(target)[:2] != entry['base'][:2] and _sha256(target) != entry['base'][2]:
+            return 'stale'
+        backup = self.backup / rel
+        backup.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(target, backup)
+        try:
+            os.link(prepared, target)
+            mode = 'link'
+        except OSError:
+            temp = target.with_name(target.name + '.tmp')
+            shutil.copyfile(prepared, temp)
+            os.replace(temp, target)
+            mode = 'copy'
+        applied[rel] = {'code': code, 'mode': mode, 'stat': _stat(target)}
+        return 'applied'
+
+    def _release(self, rel: str):
+        """Give a file back to English: restore the original unless an update already replaced ours."""
+        record = self.state['applied'].pop(rel, None)
+        backup = self.backup / rel
+        if not backup.exists():
+            return
+        target = self.native / rel
+        if record is None or not target.exists() or self._ours(rel, record):
+            os.replace(backup, target)
+        else:
+            backup.unlink()
+
+    def apply(self, code: str):
+        spec = LANGUAGES[code]
+        self.state['active'] = code
+        self.save()
+        files = self.state['prepared'].get(code, {}).get('files', {})
+        stale = []
+        for number, (rel, entry) in enumerate(sorted(files.items()), 1):
+            self._step(phase='apply', done=number, total=len(files), item=rel)
+            if self._apply_file(code, rel, entry) == 'stale':
+                stale.append(rel)
+            if number % 100 == 0:
+                self.save()
+        self.state['stale'] = stale
+        self.save()
+        self.patch_story(code, spec['column'])
+
+    def patch_story(self, code: str, column: int):
+        root = self.native / 'common_lang' / 'sd'
+        if not root.is_dir():
+            return
+        scan_file = self.work / f'cpk_unchanged_{code}.json'   # packs with nothing to translate
+        scan = _read_json(scan_file)
+        packs = sorted(p for p in root.rglob('*.cpk') if p.is_file())
+        patched = 0
+        for number, path in enumerate(packs, 1):
+            self._step(phase='story', done=number, total=len(packs), item=path.name)
+            rel = path.relative_to(self.native).as_posix()
+            journal_path = self.cpk_journal / (rel + '.json')
+            journal = _read_json(journal_path) if journal_path.exists() else None
+            current = _stat(path)
+            if journal:
+                if journal.get('done') and journal.get('stat') == current:
+                    if journal['code'] == code:
+                        patched += 1
+                        continue
+                    restore_cpk(path, journal)
+                    current = _stat(path)
+                journal_path.unlink(missing_ok=True)
+            if scan.get(rel) == current:
+                continue
+            try:
+                done = patch_cpk(path, column, journal_path, code)
+            except (OSError, ValueError, struct.error, IndexError, UnicodeError) as exc:
+                print(f'language: story pack {rel} skipped ({exc})', flush=True)
+                journal_path.unlink(missing_ok=True)
+                done = False
+            if done:
+                patched += 1
+            else:
+                scan[rel] = current
+            if number % 500 == 0:
+                _write_json(scan_file, scan)
+        _write_json(scan_file, scan)
+        self.state['story_packs'] = patched
+        self.save()
+
+    def revert(self):
+        applied = sorted(self.state['applied'])
+        for number, rel in enumerate(applied, 1):
+            self.progress.update(phase='revert', done=number, total=len(applied), item=rel)
+            self._release(rel)
+            if number % 100 == 0:
+                self.save()
+        journals = sorted(self.cpk_journal.rglob('*.json')) if self.cpk_journal.is_dir() else []
+        for number, journal_path in enumerate(journals, 1):
+            self.progress.update(phase='revert-story', done=number, total=len(journals))
+            rel = journal_path.relative_to(self.cpk_journal).as_posix()[:-len('.json')]
+            journal = _read_json(journal_path)
+            path = self.native / rel
+            if journal and path.exists() and (not journal.get('done') or journal.get('stat') == _stat(path)):
+                restore_cpk(path, journal)
+            journal_path.unlink(missing_ok=True)
+        self.state['active'] = None
+        self.state['stale'] = []
+        self.state['story_packs'] = 0
+        self.save()
+
+    # -- boot --------------------------------------------------------------
+    def recover(self) -> bool:
+        """Repair what an interrupted apply/revert or a data update left. True if a refresh is needed."""
+        changed = False
+        applied = self.state['applied']
+        if self.backup.is_dir():
+            for backup in [p for p in self.backup.rglob('*') if p.is_file()]:
+                rel = backup.relative_to(self.backup).as_posix()
+                if rel in applied:
+                    continue
+                target = self.native / rel
+                code = self.state.get('active')
+                prepared = self.prepared_dir(code) / rel if code else None
+                if not target.exists():
+                    os.replace(backup, target)
+                elif prepared and prepared.exists() and (
+                        os.path.samefile(target, prepared) or _sha256(target) == _sha256(prepared)):
+                    applied[rel] = {'code': code, 'stat': _stat(target),
+                                    'mode': 'link' if os.path.samefile(target, prepared) else 'copy'}
+                else:
+                    backup.unlink()
+                changed = True
+        for rel in list(applied):
+            record = applied[rel]
+            if not self._ours(rel, record):
+                # A data update replaced our file with (new) English: forget the old original.
+                applied.pop(rel)
+                (self.backup / rel).unlink(missing_ok=True)
+                changed = True
+        if self.cpk_journal.is_dir():
+            for journal_path in self.cpk_journal.rglob('*.json'):
+                rel = journal_path.relative_to(self.cpk_journal).as_posix()[:-len('.json')]
+                journal = _read_json(journal_path)
+                path = self.native / rel
+                if not journal or not path.exists():
+                    journal_path.unlink(missing_ok=True)
+                    changed = True
+                elif not journal.get('done'):
+                    restore_cpk(path, journal)
+                    journal_path.unlink(missing_ok=True)
+                    changed = True
+                elif journal.get('stat') != _stat(path):
+                    journal_path.unlink(missing_ok=True)
+                    changed = True
+        if changed:
+            self.save()
+        return changed
+
+    # -- jobs --------------------------------------------------------------
+    def busy(self) -> bool:
+        return self.thread is not None and self.thread.is_alive()
+
+    def start(self, code: str) -> bool:
+        if code not in LANGUAGES:
+            raise ValueError('Unknown language: ' + code)
+        with self.lock:
+            if self.busy():
+                return False
+            self.cancel = False
+            self.progress = {'phase': 'starting', 'target': code}
+            self.thread = threading.Thread(target=self._run, args=(code,), daemon=True,
+                                           name='FFBE-Language')
+            self.thread.start()
+            return True
+
+    def run(self, code: str):
+        """Switch to `code` in the calling thread."""
+        active = self.state.get('active')
+        if code == 'en':
+            self.revert()
+            return
+        if active and active != code:
+            self.revert()
+        self.prepare(code)
+        self.apply(code)
+
+    def _run(self, code: str):
+        try:
+            self.run(code)
+            errors = self.state['prepared'].get(code, {}).get('stats', {}).get('download_errors', 0)
+            self.progress = {'phase': 'done', 'target': code, 'finished': int(time.time()),
+                             'download_errors': errors}
+        except Cancelled:
+            self.progress = {'phase': 'cancelled', 'target': code}
+            self.save()
+        except Exception as exc:
+            traceback.print_exc()
+            self.progress = {'phase': 'error', 'target': code, 'error': f'{type(exc).__name__}: {exc}'}
+            self.save()
+
+    def remove(self, code: str):
+        """Delete a language's downloaded and prepared data (it must not be active)."""
+        if self.busy() or self.state.get('active') == code or code == 'en':
+            raise ValueError('Switch to another language first.')
+        shutil.rmtree(self.work / code, ignore_errors=True)
+        archive = LANGUAGES[code]['archive']
+        shutil.rmtree(self.work / 'cache' / archive, ignore_errors=True)
+        self.state['prepared'].pop(code, None)
+        self.save()
+
+    def status(self) -> dict:
+        for _ in range(5):   # the job thread may be adding entries meanwhile
+            try:
+                prepared = {code: {'stats': dict(value.get('stats', {})), 'files': len(value.get('files', {})),
+                                   'when': value.get('when')}
+                            for code, value in list(self.state['prepared'].items())}
+                break
+            except RuntimeError:
+                time.sleep(0.05)
+        else:
+            prepared = {}
+        return {'available': True, 'active': self.state.get('active') or 'en', 'busy': self.busy(),
+                'progress': dict(self.progress), 'prepared': prepared,
+                'applied_files': len(self.state['applied']), 'story_packs': self.state.get('story_packs', 0),
+                'stale': len(self.state.get('stale', [])),
+                'languages': [{'code': code, 'label': spec['label']} for code, spec in LANGUAGES.items()]}
+
+
+# ---------------------------------------------------------------- server hooks ---------------------------------
+
+MANAGER: LanguageManager | None = None
+
+
+def boot(native_root, work_root) -> LanguageManager | None:
+    """Called once at app start, before the client reads its files: repair, then refresh in background."""
+    global MANAGER
+    try:
+        MANAGER = LanguageManager(native_root, work_root)
+        MANAGER.recover()
+        active = MANAGER.state.get('active')
+        if active and active in LANGUAGES:
+            MANAGER.start(active)   # picks up packs a data update added or replaced
+    except Exception as exc:
+        print(f'language: boot failed ({exc!r})', flush=True)
+    return MANAGER
+
+
+def handle_http(handler) -> None:
+    """GET/POST /api/language for the dashboard."""
+    code = 200
+    try:
+        if handler.client_address[0] not in ('127.0.0.1', '::1'):
+            raise PermissionError('Local access only.')
+        if MANAGER is None:
+            result = {'available': False, 'reason': 'The language option runs inside the Android app.'}
+        else:
+            if handler.command == 'POST':
+                length = int(handler.headers.get('Content-Length', '0'))
+                if length > 4096:
+                    raise ValueError('Request too large.')
+                body = json.loads(handler.rfile.read(length) or b'{}')
+                action = body.get('action')
+                if action == 'set':
+                    if not MANAGER.start(str(body.get('language', ''))):
+                        raise ValueError('A language change is already running.')
+                elif action == 'cancel':
+                    MANAGER.cancel = True
+                elif action == 'remove':
+                    MANAGER.remove(str(body.get('language', '')))
+                else:
+                    raise ValueError('Unknown action.')
+            result = MANAGER.status()
+    except (ValueError, PermissionError, OSError) as exc:
+        code, result = 400, {'error': str(exc)}
+    data = json.dumps(result, ensure_ascii=False).encode('utf-8')
+    handler.send_response(code)
+    handler.send_header('Content-Type', 'application/json; charset=utf-8')
+    handler.send_header('Cache-Control', 'no-store')
+    handler.send_header('Content-Length', str(len(data)))
+    handler.end_headers()
+    handler.wfile.write(data)

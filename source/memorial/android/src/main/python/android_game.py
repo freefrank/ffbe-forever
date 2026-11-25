@@ -403,6 +403,10 @@ def start(writable_root, data_root=None):
     _sync_ota_patches(root, budget=OTA_BUDGET_SECONDS)   # before LocalGame imports the server modules
     native_files = root.parent
     if (native_files / 'mst').is_dir() and (native_files / 'common_lang').is_dir():
+        try:   # FFBE-Forever language option: repair before the client opens its files
+            __import__('exvius_language').boot(native_files, root)
+        except Exception as exc:
+            print(f'language: {exc!r}', flush=True)
         # Content availability is consulted while LocalGame loads the save.
         # Bind the real native cache before that initialization takes place.
         os.environ['CDN_ROOT'] = str(native_files)

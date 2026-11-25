@@ -41,7 +41,11 @@ No root, ADB, or computer is required to configure your experience:
    * Switch banner progression modes (Auto-Advance, Manual Era Selection, or Unlock All).
    * **Mailbox Dispatcher**: Instantly send custom bundles of Lapis, Gil, Summon Tickets, or King Metal Minituars straight to your in-game mailbox.
 
-### 5. Modern Hardware & Android 16 Support
+### 5. Game Language Option
+* Switch the game to any language of the original Global client (繁體中文, 한국어, Français, Deutsch, Español, ภาษาไทย, Bahasa Indonesia) from the dashboard's **Game Language** card.
+* The official translations are downloaded once (about 0.5 GB) from the public end-of-service archive on archive.org. English is restored exactly. See [docs/LANGUAGES.md](docs/LANGUAGES.md) ([简体中文](docs/LANGUAGES.zh-CN.md)).
+
+### 6. Modern Hardware & Android 16 Support
 * **64-bit Native Execution**: Runs smoothly on modern 64-bit devices (Snapdragon 8 Gen 2/3/4, Google Tensor, etc.).
 * **Crash Safeguards**: Includes native memory protections against Knox RKP and Android 16 Write-XOR-Execute (W^X) restrictions, plus companion Vision Card null-pointer dereference safeguards.
 

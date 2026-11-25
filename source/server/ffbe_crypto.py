@@ -156,3 +156,29 @@ def aes_ecb_decrypt(key: bytes, data: bytes) -> bytes:
     if proc.returncode != 0:
         raise RuntimeError("openssl failed: " + proc.stderr.decode(errors="replace").strip())
     return proc.stdout
+
+
+def aes_ecb_encrypt(key: bytes, data: bytes) -> bytes:
+    """Raw AES-128-ECB encrypt, no padding: the inverse of `aes_ecb_decrypt`, on the same backends.
+
+    Used to re-encode localized-text tables stored in ECB; the caller supplies already padded blocks.
+    """
+    if len(key) != 16:
+        raise ValueError("key must be 16 bytes")
+    if len(data) % 16:
+        raise ValueError("plaintext not 16-byte aligned")
+    if not data:
+        return b""
+    if _HAVE_LIB:
+        op = Cipher(algorithms.AES(key), modes.ECB()).encryptor()
+        return op.update(data) + op.finalize()
+    if _HAVE_JAVA:
+        return _raw_java(key, data, None, encrypt=True)
+    proc = subprocess.run(
+        ["openssl", "enc", "-e", "-aes-128-ecb", "-nopad", "-K", key.hex()],
+        input=data,
+        capture_output=True,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError("openssl failed: " + proc.stderr.decode(errors="replace").strip())
+    return proc.stdout

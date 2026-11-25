@@ -1,0 +1,42 @@
+# Game language option
+
+[简体中文](LANGUAGES.zh-CN.md)
+
+The dashboard (`http://localhost:8080`) has a **Game Language** card. It switches the game between
+English and the other languages of the original Global client: 繁體中文, 한국어, Français, Deutsch,
+Español, ภาษาไทย and Bahasa Indonesia.
+
+## How it works
+
+The Global client always reads its English files and shows the first text column. Choosing a language
+rewrites those English files on the phone, and every change can be undone:
+
+| Content | Source | What changes on the phone |
+| --- | --- | --- |
+| Menus, unit, item, ability and quest names, descriptions, battle dialogue (`localized_texts/en/*.dat`) | The retail table for that language, from the public [end-of-service CDN archive](https://archive.org/details/ffbe-eos-contentserver-archive) on archive.org | Merged into the phone's own table row by row. A row is translated only if the archive's English matches the phone's English, so text this project added or reworded stays English. |
+| Images with text (`en/sd/*.cpk`) | The archive's pack for that language | Swapped in only for untouched retail English packs. Packs this project repaired or added are kept. |
+| Story scenes (`common_lang/sd/*.cpk`) | Already on the phone: every `*_sg.txt` script holds all eight languages | The chosen column is copied into the English one, and the TOC entry is repointed to the rewritten member. The original TOC is saved. |
+
+- **Download size.** About 0.5 GB per language (Traditional Chinese: 114 MB of text tables and 167 image packs).
+- **Downloads.** Files come straight from archive.org, one at a time. Nothing else is contacted.
+- **Restart.** Restart the game after a change. The client loads its text at start-up.
+- **Back to English.** English restores the original files exactly. The originals are moved aside, never copied.
+- **Data updates.** If an update replaces a translated file, the new English file is kept. The next start translates it again in the background.
+- **Delete Downloaded Language Data** removes a language's files once it is no longer active.
+
+## What stays English
+
+- Text that is not in the retail tables, such as this project's own events, banners and messages.
+- Story scenes restored from the Memorial download. Those packs only hold English.
+- The few start-up strings inside the APK (`assets/localized_texts/*/0ThfQQWd.csv`).
+- Server-side names in the dashboard and in logs. The server's logic matches English names, so its tables are not changed.
+- `P_GS_ACTIVE_LANGUAGES` stays `en`. The client keeps using its English file paths.
+
+## For maintainers
+
+- `source/server/exvius_language.py` holds the merge, the CPK patch, apply and revert, the start-up repair and the `/api/language` handler.
+- `source/server/content/language_archive_index.json` lists the archive files used. Rebuild it with `python source/exvius/build_language_index.py`.
+- The text-table keys are read on the phone from the installed `libgame.so`, which is identical to the original (`client_manifest.py`).
+- `source/exvius/test_language.py` covers the merge, the CPK patch and the apply/revert round trip with synthetic data.
+- The approach follows the [ffbe-offline-localization](https://github.com/S0524/ffbe-offline-localization) guide (GPL-3.0): `key^text^text` rows, and story members appended with a repointed TOC. The code here is a separate implementation.
+- Untested on a device so far: the on-phone key extraction, download speed and the first full run.

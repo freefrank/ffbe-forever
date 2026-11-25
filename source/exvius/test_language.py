@@ -1,0 +1,316 @@
+"""The in-game language option: text-table merge, story-pack patch, and reversible apply/revert.
+
+Everything here is synthetic (no game data, no network): tables are encrypted with a test key, CPK
+packs are built by a minimal writer, and the archive is a dict.
+"""
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import struct
+import sys
+import tempfile
+import unittest
+
+PROJECT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(PROJECT / 'source/server'))
+import exvius_language as language
+from ffbe_crypto import aes_ecb_encrypt, cbc_encrypt, key16
+
+KEY = 'TestKey1'
+TOKEN = 'AbCdEf12'
+
+
+def table(rows, mode='ecb', per_line=2, layers=1):
+    """A localized-text `.dat`: base64 lines, each an encrypted block of `\n`-joined rows."""
+    lines = []
+    for start in range(0, len(rows), per_line):
+        body = ''.join(row + '\n' for row in rows[start:start + per_line]).encode('utf-8')
+        for _ in range(layers):
+            pad = 16 - len(body) % 16
+            body += bytes([pad]) * pad
+        if mode == 'cbc':
+            lines.append(cbc_encrypt(key16(KEY), body))
+        else:
+            lines.append(base64.b64encode(aes_ecb_encrypt(key16(KEY), body)).decode())
+    return ('\n'.join(lines) + '\n').encode('ascii')
+
+
+def texts(raw):
+    _, records = language.decode_table(raw, KEY)
+    return [row for _, _, text in records for row in text.splitlines()]
+
+
+# ---- a minimal CRI CPK writer, enough for the reader under test --------------------------------------------
+
+def utf_table(name, columns, rows, encrypt):
+    """columns: [(name, kind)] with kind 'str' | 'u32' | 'u64'; every column is per-row."""
+    strings = bytearray(b'<NULL>\0')
+    offsets = {}
+
+    def string(value):
+        if value not in offsets:
+            offsets[value] = len(strings)
+            strings.extend(value.encode() + b'\0')
+        return offsets[value]
+
+    name_off = string(name)
+    kinds = {'str': (0x5A, '>I'), 'u32': (0x54, '>I'), 'u64': (0x56, '>Q')}
+    schema = b''.join(bytes([kinds[k][0]]) + struct.pack('>I', string(c)) for c, k in columns)
+    body = bytearray()
+    for row in rows:
+        for column, kind in columns:
+            value = row[column]
+            body += struct.pack(kinds[kind][1], string(value) if kind == 'str' else value)
+    row_length = sum(4 if k in ('str', 'u32') else 8 for _, k in columns)
+    rows_off = 24 + len(schema)
+    strings_off = rows_off + len(body)
+    data_off = strings_off + len(strings)
+    head = struct.pack('>IIII', rows_off, strings_off, data_off, name_off)
+    head += struct.pack('>HHI', len(columns), row_length, len(rows))
+    content = head + schema + bytes(body) + bytes(strings)
+    raw = b'@UTF' + struct.pack('>I', len(content)) + content
+    return language._xor_utf(raw) if encrypt else raw
+
+
+def cpk(members, encrypt=True):
+    """members: [(name, bytes)] -> CPK bytes with a header chunk, a TOC chunk and 16-aligned content."""
+    toc_offset = 0x800
+    rows, blob, content = [], bytearray(), None
+    toc_probe = utf_table('CpkTocInfo', [('FileName', 'str'), ('FileSize', 'u32'),
+                                         ('ExtractSize', 'u32'), ('FileOffset', 'u64')],
+                          [{'FileName': n, 'FileSize': 0, 'ExtractSize': 0, 'FileOffset': 0} for n, _ in members],
+                          encrypt)
+    content = toc_offset + 16 + len(toc_probe)
+    content += (-content) % 16
+    for name, data in members:
+        rows.append({'FileName': name, 'FileSize': len(data), 'ExtractSize': len(data),
+                     'FileOffset': content + len(blob) - toc_offset})
+        blob += data + b'\0' * ((-len(data)) % 16)
+    toc = utf_table('CpkTocInfo', [('FileName', 'str'), ('FileSize', 'u32'),
+                                   ('ExtractSize', 'u32'), ('FileOffset', 'u64')], rows, encrypt)
+    header = utf_table('CpkHeader', [('ContentOffset', 'u64'), ('TocOffset', 'u64'), ('Align', 'u32')],
+                       [{'ContentOffset': content, 'TocOffset': toc_offset, 'Align': 8}], encrypt)
+    out = bytearray(b'CPK ' + b'\xff\0\0\0' + struct.pack('<Q', len(header)) + header)
+    out += b'\0' * (toc_offset - len(out))
+    out += b'TOC ' + b'\xff\0\0\0' + struct.pack('<Q', len(toc)) + toc
+    out += b'\0' * (content - len(out))
+    return bytes(out + blob)
+
+
+def members_of(path):
+    with open(path, 'rb') as stream:
+        info = language.read_cpk(stream)
+        found = {}
+        for row in info['table'].rows:
+            stream.seek(info['base'] + info['table'].get(row, 'FileOffset'))
+            found[info['table'].get(row, 'FileName')] = stream.read(info['table'].get(row, 'FileSize'))
+        return found
+
+
+SG = '100000^Rain^雷因^레인^Rain^Rain^Rain^Rain^Rain\n100001^Narration^^^^^^^\n'.encode('utf-8')
+
+
+class TextTableTests(unittest.TestCase):
+    def test_reencode_is_byte_identical(self):
+        for mode in ('ecb', 'cbc'):
+            for layers in (1, 2):
+                raw = table(['A_1^One^One', 'A_2^Two^Two', 'A_3^Three^Three'], mode, layers=layers)
+                found, records = language.decode_table(raw, KEY)
+                self.assertEqual(found, mode)
+                again = [language.encode_line(found, KEY, text, n) for _, n, text in records]
+                self.assertEqual(('\n'.join(again) + '\n').encode(), raw)
+
+    def test_merge_translates_only_matching_english(self):
+        base = table(['A_1^One^One', 'A_2^Two (offline wording)^Two (offline wording)', 'A_3^Added^Added',
+                      '{"ID":"7","P_LOCAL":"Hi^Hi","N":"x"}'])
+        archive = table(['A_1^One^壹', 'A_2^Two^貳', 'A_4^Four^肆', '{"ID":"7","P_LOCAL":"Hi^嗨","N":"x"}'])
+        merged, stats = language.merge_table(base, language.table_translations(archive, KEY), KEY)
+        rows = texts(merged)
+        self.assertEqual(rows[0], 'A_1^壹^壹')
+        self.assertEqual(rows[1], 'A_2^Two (offline wording)^Two (offline wording)')
+        self.assertEqual(rows[2], 'A_3^Added^Added')
+        self.assertEqual(json.loads(rows[3]), {'ID': '7', 'P_LOCAL': '嗨^嗨', 'N': 'x'})
+        self.assertEqual(stats, {'rows': 4, 'translated': 2, 'missing': 1, 'reworded': 1})
+        self.assertEqual([r.split('^')[0] for r in rows[:3]], ['A_1', 'A_2', 'A_3'])
+
+    def test_untouched_table_stays_identical(self):
+        base = table(['A_1^One^One'])
+        merged, stats = language.merge_table(base, {}, KEY)
+        self.assertEqual(merged, base)
+        self.assertEqual(stats['translated'], 0)
+
+
+class StoryPackTests(unittest.TestCase):
+    def test_patch_and_restore(self):
+        for encrypt in (True, False):
+            with tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / 'Ver1_100.cpk'
+                original = cpk([('a.png', b'PNG' * 7), ('100_event_text_sg.txt', SG), ('100_event_text.txt', b'x')],
+                               encrypt)
+                path.write_bytes(original)
+                journal = Path(folder) / 'j.json'
+                self.assertTrue(language.patch_cpk(path, 1, journal, 'zh-Hant'))
+                found = members_of(path)
+                self.assertEqual(list(found), ['a.png', '100_event_text_sg.txt', '100_event_text.txt'])
+                self.assertEqual(found['a.png'], b'PNG' * 7)
+                lines = found['100_event_text_sg.txt'].decode('utf-8').splitlines()
+                self.assertEqual(lines[0], '100000^雷因^雷因^레인^Rain^Rain^Rain^Rain^Rain')
+                self.assertEqual(lines[1], '100001^Narration^^^^^^^')
+                self.assertTrue(language.restore_cpk(path, json.loads(journal.read_text())))
+                self.assertEqual(path.read_bytes(), original)
+
+    def test_nothing_to_translate_leaves_pack_alone(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'p.cpk'
+            original = cpk([('x_sg.txt', b'1^Hello^Hello^Hello^Hello^Hello^Hello^Hello^Hello\n')])
+            path.write_bytes(original)
+            self.assertFalse(language.patch_cpk(path, 1, Path(folder) / 'j.json', 'zh-Hant'))
+            self.assertEqual(path.read_bytes(), original)
+
+    def test_japanese_source_is_not_used(self):
+        self.assertIsNone(language.localize_sg('1^Hello^こんにちは^^^^^^\n'.encode(), 1))
+
+    def test_crilayla_passthrough(self):
+        self.assertEqual(language.crilayla_decompress(b'plain'), b'plain')
+
+
+class ManagerTests(unittest.TestCase):
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        root = Path(self.folder.name)
+        self.native, self.work = root / 'files', root / 'files' / 'exvius'
+        self.write('localized_texts/en/Ver3_' + TOKEN + '.dat', table(['K_1^Fire^Fire', 'K_2^Mine^Mine']))
+        self.write('en/sd/area/Ver2_area1.cpk', b'english area art')
+        self.write('en/sd/area/Banner-Local.png', b'project art')
+        self.write('common_lang/sd/event/Ver1_100.cpk', cpk([('100_event_text_sg.txt', SG)]))
+        self.write('common_lang/sd/event/Ver1_200.cpk', cpk([('200.png', b'png')]))
+        self.archive = {
+            'localized_texts/zh/Ver9_' + TOKEN + '.dat': table(['K_1^Fire^火焰', 'K_2^Mine^地雷']),
+            'zh/sd/area/Ver5_area1.cpk': b'chinese area art',
+        }
+        self.index = {'source': {'url': 'x', 'prefix': ''},
+                      'text': {'zh': {TOKEN: ['Ver9_' + TOKEN + '.dat', len(self.archive['localized_texts/zh/Ver9_' + TOKEN + '.dat'])]}},
+                      'sd': {'zh': {'area/area1.cpk': ['area/Ver5_area1.cpk', len(self.archive['zh/sd/area/Ver5_area1.cpk'])]}},
+                      'en_sd': {'area/Ver2_area1.cpk': len(b'english area art')}}
+        self.snapshot = self.tree()
+
+    def tearDown(self):
+        self.folder.cleanup()
+
+    def write(self, rel, data):
+        path = self.native / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+
+    def tree(self):
+        return {p.relative_to(self.native).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+                for p in self.native.rglob('*') if p.is_file() and 'exvius' not in p.relative_to(self.native).parts}
+
+    def manager(self):
+        def fetch(index, relative, target, size=None):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(self.archive[relative])
+        return language.LanguageManager(self.native, self.work, keys={TOKEN: KEY}, fetch=fetch, index=self.index)
+
+    def test_apply_and_revert_round_trip(self):
+        manager = self.manager()
+        manager.run('zh-Hant')
+        self.assertEqual(manager.state['active'], 'zh-Hant')
+        self.assertEqual(texts((self.native / ('localized_texts/en/Ver3_' + TOKEN + '.dat')).read_bytes()),
+                         ['K_1^火焰^火焰', 'K_2^地雷^地雷'])
+        self.assertEqual((self.native / 'en/sd/area/Ver2_area1.cpk').read_bytes(), b'chinese area art')
+        self.assertEqual((self.native / 'en/sd/area/Banner-Local.png').read_bytes(), b'project art')
+        story = members_of(self.native / 'common_lang/sd/event/Ver1_100.cpk')['100_event_text_sg.txt']
+        self.assertTrue(story.decode('utf-8').startswith('100000^雷因^'))
+        self.assertEqual(manager.state['story_packs'], 1)
+        # A second run (the boot refresh) changes nothing.
+        before = self.tree()
+        self.manager().run('zh-Hant')
+        self.assertEqual(self.tree(), before)
+        reopened = self.manager()
+        reopened.run('en')
+        self.assertEqual(self.tree(), self.snapshot)
+        self.assertFalse(any((self.work / 'lang' / 'backup').rglob('*.*')))
+
+    def test_data_update_over_an_applied_file(self):
+        manager = self.manager()
+        manager.run('zh-Hant')
+        # The updater writes a new English table over ours (same name, new content).
+        updated = table(['K_1^Fire!^Fire!', 'K_2^Mine^Mine'])
+        target = self.native / ('localized_texts/en/Ver3_' + TOKEN + '.dat')
+        temp = target.with_name('x.installing')
+        temp.write_bytes(updated)
+        os.replace(temp, target)
+        manager = self.manager()
+        self.assertTrue(manager.recover())
+        manager.run('zh-Hant')
+        self.assertEqual(texts(target.read_bytes()), ['K_1^Fire!^Fire!', 'K_2^地雷^地雷'])
+        manager.run('en')
+        self.assertEqual(target.read_bytes(), updated)
+
+    def test_interrupted_apply_is_recovered(self):
+        manager = self.manager()
+        manager.prepare('zh-Hant')
+        # Crash right after moving the original aside, before linking the prepared file.
+        rel = 'en/sd/area/Ver2_area1.cpk'
+        backup = self.work / 'lang' / 'backup' / rel
+        backup.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(self.native / rel, backup)
+        self.manager().recover()
+        self.assertEqual(self.tree(), self.snapshot)
+
+    def test_unknown_language_is_rejected(self):
+        with self.assertRaises(ValueError):
+            self.manager().start('xx')
+
+
+class FakeHandler:
+    def __init__(self, command, body=b'', address='127.0.0.1'):
+        import io
+        self.command, self.client_address = command, (address, 1)
+        self.headers = {'Content-Length': str(len(body))}
+        self.rfile, self.wfile = io.BytesIO(body), io.BytesIO()
+        self.code = None
+
+    def send_response(self, code):
+        self.code = code
+
+    def send_header(self, *_):
+        pass
+
+    def end_headers(self):
+        pass
+
+    def reply(self):
+        return json.loads(self.wfile.getvalue())
+
+
+class HttpTests(unittest.TestCase):
+    def tearDown(self):
+        language.MANAGER = None
+
+    def test_status_and_errors(self):
+        language.MANAGER = None
+        handler = FakeHandler('GET')
+        language.handle_http(handler)
+        self.assertEqual((handler.code, handler.reply()['available']), (200, False))
+        with tempfile.TemporaryDirectory() as folder:
+            language.MANAGER = language.LanguageManager(folder, folder, keys={}, index={})
+            handler = FakeHandler('GET')
+            language.handle_http(handler)
+            reply = handler.reply()
+            self.assertEqual((reply['active'], reply['busy']), ('en', False))
+            self.assertIn('zh-Hant', [row['code'] for row in reply['languages']])
+            handler = FakeHandler('POST', json.dumps({'action': 'set', 'language': 'xx'}).encode())
+            language.handle_http(handler)
+            self.assertEqual(handler.code, 400)
+            handler = FakeHandler('GET', address='10.0.0.2')
+            language.handle_http(handler)
+            self.assertEqual(handler.code, 400)
+
+
+if __name__ == '__main__':
+    unittest.main()
