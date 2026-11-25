@@ -39,7 +39,21 @@ import traceback
 import urllib.parse
 import urllib.request
 
-from ffbe_crypto import aes_ecb_decrypt, aes_ecb_encrypt, cbc_decrypt, cbc_encrypt, key16
+from ffbe_crypto import aes_ecb_decrypt, cbc_decrypt, cbc_encrypt, key16
+
+try:
+    from ffbe_crypto import aes_ecb_encrypt
+except ImportError:   # an older ffbe_crypto (e.g. from an OTA patch set) has no ECB encrypt yet
+    def aes_ecb_encrypt(key: bytes, data: bytes) -> bytes:
+        try:
+            from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+            op = Cipher(algorithms.AES(key), modes.ECB()).encryptor()
+            return op.update(data) + op.finalize()
+        except ImportError:
+            from java import jclass
+            cipher = jclass('javax.crypto.Cipher').getInstance('AES/ECB/NoPadding')
+            cipher.init(1, jclass('javax.crypto.spec.SecretKeySpec')(key, 'AES'))
+            return bytes(cipher.doFinal(data))
 
 HERE = Path(__file__).resolve().parent
 INDEX_FILE = HERE / 'content' / 'language_archive_index.json'
@@ -130,8 +144,12 @@ def _norm(text: str) -> str:
     return ' '.join(text.split())
 
 
-def _json_row(line: str):
-    """(row id, object) for a JSON-object row such as F_TEXT_BATTLE_SCRIPT, else None."""
+def _json_row(line: str, seen: dict):
+    """(row id, object) for a JSON-object row such as F_TEXT_BATTLE_SCRIPT, else None.
+
+    The first field is not unique (one battle script id has several rows), so the id also counts
+    its occurrence: `P_BATTLE_SCRIPT_INFO=1001#2` is the second row of script 1001.
+    """
     if not line.lstrip().startswith('{'):
         return None
     try:
@@ -141,24 +159,29 @@ def _json_row(line: str):
     if not isinstance(value, dict) or not value:
         return None
     first = next(iter(value))
-    return f'{first}={value[first]}', value
+    base = f'{first}={value[first]}'
+    seen[base] = seen.get(base, 0) + 1
+    return base, f'{base}#{seen[base]}', value
 
 
 def table_translations(raw: bytes, key: str) -> dict:
     """{text key: (archive English, translated text)} from a retail table of another language.
 
-    JSON-object rows are keyed `('json', '<first field>=<value>', field)` for each `EN^LANG` field.
+    JSON-object rows are keyed `('json', '<first field>=<value>#<n>', field)` for each `EN^LANG`
+    field, and also `('json-en', '<first field>=<value>', field, English)` for rows whose position moved.
     """
     _, records = decode_table(raw, key)
     out = {}
+    seen = {}
     for _, _, text in records:
         for line in text.splitlines():
-            row = _json_row(line)
+            row = _json_row(line, seen)
             if row is not None:
-                for field, value in row[1].items():
+                for field, value in row[2].items():
                     cells = value.split('^') if isinstance(value, str) else []
                     if len(cells) >= 2 and cells[1].strip():
-                        out[('json', row[0], field)] = (cells[0], cells[1])
+                        out[('json', row[1], field)] = (cells[0], cells[1])
+                        out.setdefault(('json-en', row[0], field, _norm(cells[0])), (cells[0], cells[1]))
                 continue
             parts = line.split('^')
             if len(parts) >= 3 and parts[2].strip():
@@ -166,11 +189,11 @@ def table_translations(raw: bytes, key: str) -> dict:
     return out
 
 
-def _merge_json(body: str, translations: dict, stats: dict) -> str:
-    row = _json_row(body)
+def _merge_json(body: str, translations: dict, stats: dict, seen: dict) -> str:
+    row = _json_row(body, seen)
     if row is None:
         return body
-    row_id, value = row
+    base_id, row_id, value = row
     changed = False
     for field, current in value.items():
         cells = current.split('^') if isinstance(current, str) else []
@@ -178,6 +201,8 @@ def _merge_json(body: str, translations: dict, stats: dict) -> str:
             continue
         stats['rows'] += 1
         found = translations.get(('json', row_id, field))
+        if found is None or _norm(found[0]) != _norm(cells[0]):
+            found = translations.get(('json-en', base_id, field, _norm(cells[0])), found)
         if found is None:
             stats['missing'] += 1
         elif _norm(found[0]) != _norm(cells[0]):
@@ -195,6 +220,7 @@ def merge_table(base: bytes, translations: dict, key: str) -> tuple[bytes, dict]
     mode, records = decode_table(base, key)
     stats = {'rows': 0, 'translated': 0, 'missing': 0, 'reworded': 0}
     lines_out = []
+    seen = {}
     for line, layers, text in records:
         rows = []
         changed = False
@@ -203,7 +229,7 @@ def merge_table(base: bytes, translations: dict, key: str) -> tuple[bytes, dict]
             ending = row[len(body):]
             parts = body.split('^')
             if body.lstrip().startswith('{'):
-                new = _merge_json(body, translations, stats)
+                new = _merge_json(body, translations, stats, seen)
                 if new != body:
                     body, changed = new, True
             elif len(parts) >= 2 and parts[0]:
@@ -440,6 +466,20 @@ def patch_cpk(path: Path, column: int, journal_path: Path, code: str) -> bool:
     return True
 
 
+def cpk_state(path: Path, journal: dict) -> str:
+    """'patched', 'original' (TOC untouched) or 'foreign' (the pack was replaced since)."""
+    original = base64.b64decode(journal['toc'])
+    try:
+        with open(path, 'rb') as stream:
+            stream.seek(journal['toc_pos'])
+            current = stream.read(len(original))
+    except OSError:
+        return 'foreign'
+    if current == original:
+        return 'original'
+    return 'patched' if hashlib.sha256(current).hexdigest() == journal['new_toc'] else 'foreign'
+
+
 def restore_cpk(path: Path, journal: dict) -> bool:
     """Put the original TOC back and cut the appended members. False if the file is not ours."""
     if not path.exists():
@@ -511,6 +551,15 @@ def device_text_keys() -> dict[str, str]:
             if row['table'].startswith('F_TEXT')}
 
 
+def _opener():
+    """urllib with Android's system CA store on the device (Python there has no CA bundle of its own)."""
+    try:
+        from android_game import _android_ssl_context
+        return urllib.request.build_opener(urllib.request.HTTPSHandler(context=_android_ssl_context()))
+    except Exception:
+        return urllib.request.build_opener()
+
+
 def archive_fetch(index: dict, relative: str, target: Path, size: int | None = None):
     """Download one archive member to `target` (atomic), checking its listed size."""
     source = index['source']
@@ -518,10 +567,11 @@ def archive_fetch(index: dict, relative: str, target: Path, size: int | None = N
     temp = target.with_name(target.name + '.part')
     target.parent.mkdir(parents=True, exist_ok=True)
     error = None
+    opener = _opener()
     for attempt in range(3):
         try:
             request = urllib.request.Request(url, headers={'User-Agent': USER_AGENT})
-            with urllib.request.urlopen(request, timeout=120) as response, open(temp, 'wb') as stream:
+            with opener.open(request, timeout=120) as response, open(temp, 'wb') as stream:
                 shutil.copyfileobj(response, stream, 1 << 20)
             if size is not None and temp.stat().st_size != size:
                 raise OSError(f'size {temp.stat().st_size} != {size}')
@@ -603,7 +653,7 @@ class LanguageManager:
         files = prepared['files']
         out = self.prepared_dir(code)
         stats = {'text_tables': 0, 'rows_translated': 0, 'rows_kept_missing': 0, 'rows_kept_reworded': 0,
-                 'text_no_key': 0, 'images': 0, 'images_kept': 0, 'download_errors': 0}
+                 'text_no_key': 0, 'text_errors': 0, 'images': 0, 'images_kept': 0, 'download_errors': 0}
         seen = set()
 
         text_dir = self.native / 'localized_texts' / 'en'
@@ -639,9 +689,14 @@ class LanguageManager:
                     print(f'language: {exc}', flush=True)
                     stats['download_errors'] += 1
                     continue
-            if token not in translations:
-                translations = {token: table_translations(cache.read_bytes(), keys[token])}
-            merged, table_stats = merge_table(base.read_bytes(), translations[token], keys[token])
+            try:
+                if token not in translations:
+                    translations = {token: table_translations(cache.read_bytes(), keys[token])}
+                merged, table_stats = merge_table(base.read_bytes(), translations[token], keys[token])
+            except (ValueError, UnicodeError, RuntimeError, OSError) as exc:
+                print(f'language: text table {name} kept English ({exc})', flush=True)
+                stats['text_errors'] += 1
+                continue
             stats['rows_translated'] += table_stats['translated']
             stats['rows_kept_missing'] += table_stats['missing']
             stats['rows_kept_reworded'] += table_stats['reworded']
@@ -675,6 +730,10 @@ class LanguageManager:
             match = VERSIONED.match(name)
             source = index['sd'][archive].get(directory + '/' + (match[2] if match else name))
             if source is None:
+                continue
+            newer = VERSIONED.match(source[0].rpartition('/')[2])
+            if match and newer and int(newer[1]) < int(match[1]):
+                stats['images_kept'] += 1   # the language's pack predates this English art
                 continue
             seen.add(rel)
             entry = files.get(rel)
@@ -711,6 +770,20 @@ class LanguageManager:
             prepared = self.prepared_dir(record['code']) / rel
             return prepared.exists() and os.path.samefile(target, prepared)
         return _stat(target) == record.get('stat')
+
+    def _translation_of(self, rel: str, target: Path):
+        """The language whose prepared file `target` is, or None (e.g. English from a data update)."""
+        digest = None
+        for code, prepared in self.state['prepared'].items():
+            entry = prepared.get('files', {}).get(rel)
+            candidate = self.prepared_dir(code) / rel
+            if candidate.exists() and os.path.samefile(target, candidate):
+                return code
+            if entry:
+                digest = digest or _sha256(target)
+                if digest == entry.get('out'):
+                    return code
+        return None
 
     def _apply_file(self, code: str, rel: str, entry: dict) -> str:
         applied = self.state['applied']
@@ -781,7 +854,7 @@ class LanguageManager:
             journal = _read_json(journal_path) if journal_path.exists() else None
             current = _stat(path)
             if journal:
-                if journal.get('done') and journal.get('stat') == current:
+                if cpk_state(path, journal) == 'patched':
                     if journal['code'] == code:
                         patched += 1
                         continue
@@ -819,8 +892,8 @@ class LanguageManager:
             rel = journal_path.relative_to(self.cpk_journal).as_posix()[:-len('.json')]
             journal = _read_json(journal_path)
             path = self.native / rel
-            if journal and path.exists() and (not journal.get('done') or journal.get('stat') == _stat(path)):
-                restore_cpk(path, journal)
+            if journal and path.exists():
+                restore_cpk(path, journal)   # checks the TOC bytes; leaves a replaced pack alone
             journal_path.unlink(missing_ok=True)
         self.state['active'] = None
         self.state['stale'] = []
@@ -832,27 +905,40 @@ class LanguageManager:
         """Repair what an interrupted apply/revert or a data update left. True if a refresh is needed."""
         changed = False
         applied = self.state['applied']
+        active = self.state.get('active')
         if self.backup.is_dir():
             for backup in [p for p in self.backup.rglob('*') if p.is_file()]:
                 rel = backup.relative_to(self.backup).as_posix()
                 if rel in applied:
                     continue
                 target = self.native / rel
-                code = self.state.get('active')
-                prepared = self.prepared_dir(code) / rel if code else None
+                code = self._translation_of(rel, target) if target.exists() else None
                 if not target.exists():
-                    os.replace(backup, target)
-                elif prepared and prepared.exists() and (
-                        os.path.samefile(target, prepared) or _sha256(target) == _sha256(prepared)):
-                    applied[rel] = {'code': code, 'stat': _stat(target),
-                                    'mode': 'link' if os.path.samefile(target, prepared) else 'copy'}
-                else:
+                    os.replace(backup, target)                 # interrupted before the link
+                elif code is not None and code == active:
+                    prepared = self.prepared_dir(code) / rel
+                    linked = prepared.exists() and os.path.samefile(target, prepared)
+                    applied[rel] = {'code': code, 'stat': _stat(target), 'mode': 'link' if linked else 'copy'}
+                elif code is not None:
+                    os.replace(backup, target)                 # a translation that is no longer wanted
+                elif _sha256(target) == _sha256(backup):
                     backup.unlink()
+                else:
+                    # Cannot tell which file is newer: keep both, the original out of the way.
+                    orphan = self.work / 'orphans' / rel
+                    orphan.parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(backup, orphan)
                 changed = True
         for rel in list(applied):
             record = applied[rel]
-            if not self._ours(rel, record):
-                # A data update replaced our file with (new) English: forget the old original.
+            target = self.native / rel
+            if not target.exists():
+                applied.pop(rel)
+                if (self.backup / rel).exists():
+                    os.replace(self.backup / rel, target)
+                changed = True
+            elif not self._ours(rel, record):
+                # A data update replaced our file with (new) English: the old original is obsolete.
                 applied.pop(rel)
                 (self.backup / rel).unlink(missing_ok=True)
                 changed = True
@@ -861,16 +947,16 @@ class LanguageManager:
                 rel = journal_path.relative_to(self.cpk_journal).as_posix()[:-len('.json')]
                 journal = _read_json(journal_path)
                 path = self.native / rel
-                if not journal or not path.exists():
-                    journal_path.unlink(missing_ok=True)
-                    changed = True
-                elif not journal.get('done'):
-                    restore_cpk(path, journal)
-                    journal_path.unlink(missing_ok=True)
-                    changed = True
-                elif journal.get('stat') != _stat(path):
-                    journal_path.unlink(missing_ok=True)
-                    changed = True
+                state = cpk_state(path, journal) if journal and path.exists() else 'foreign'
+                if state == 'patched' and journal.get('done') and journal['code'] == active:
+                    if journal.get('stat') != _stat(path):
+                        journal['stat'] = _stat(path)
+                        _write_json(journal_path, journal)
+                    continue
+                if state != 'foreign':
+                    restore_cpk(path, journal)                 # unfinished, or no longer wanted
+                journal_path.unlink(missing_ok=True)
+                changed = True
         if changed:
             self.save()
         return changed

@@ -136,6 +136,13 @@ class TextTableTests(unittest.TestCase):
         self.assertEqual(stats, {'rows': 4, 'translated': 2, 'missing': 1, 'reworded': 1})
         self.assertEqual([r.split('^')[0] for r in rows[:3]], ['A_1', 'A_2', 'A_3'])
 
+    def test_json_rows_with_repeated_ids(self):
+        base = table(['{"ID":"1","L":"A^A"}', '{"ID":"1","L":"B^B"}', '{"ID":"1","L":"C^C"}'])
+        archive = table(['{"ID":"1","L":"A^甲"}', '{"ID":"1","L":"C^丙"}', '{"ID":"1","L":"B^乙"}'])
+        merged, stats = language.merge_table(base, language.table_translations(archive, KEY), KEY)
+        self.assertEqual([json.loads(r)['L'] for r in texts(merged)], ['甲^甲', '乙^乙', '丙^丙'])
+        self.assertEqual(stats['translated'], 3)
+
     def test_untouched_table_stays_identical(self):
         base = table(['A_1^One^One'])
         merged, stats = language.merge_table(base, {}, KEY)
@@ -261,6 +268,33 @@ class ManagerTests(unittest.TestCase):
         os.replace(self.native / rel, backup)
         self.manager().recover()
         self.assertEqual(self.tree(), self.snapshot)
+
+    def test_missing_target_gets_its_original_back(self):
+        manager = self.manager()
+        manager.run('zh-Hant')
+        (self.native / 'en/sd/area/Ver2_area1.cpk').unlink()
+        self.manager().recover()
+        self.assertEqual((self.native / 'en/sd/area/Ver2_area1.cpk').read_bytes(), b'english area art')
+
+    def test_unidentified_backup_is_kept_aside(self):
+        rel = 'en/sd/area/Ver2_area1.cpk'
+        backup = self.work / 'lang' / 'backup' / rel
+        backup.parent.mkdir(parents=True, exist_ok=True)
+        backup.write_bytes(b'older english')
+        self.manager().recover()
+        self.assertEqual((self.native / rel).read_bytes(), b'english area art')
+        self.assertEqual((self.work / 'lang' / 'orphans' / rel).read_bytes(), b'older english')
+
+    def test_story_pack_replaced_by_update_is_left_alone(self):
+        manager = self.manager()
+        manager.run('zh-Hant')
+        pack = self.native / 'common_lang/sd/event/Ver1_100.cpk'
+        fresh = cpk([('100_event_text_sg.txt', SG), ('extra.png', b'new')])
+        temp = pack.with_name('x.installing')
+        temp.write_bytes(fresh)
+        os.replace(temp, pack)
+        self.manager().run('en')
+        self.assertEqual(pack.read_bytes(), fresh)
 
     def test_unknown_language_is_rejected(self):
         with self.assertRaises(ValueError):
