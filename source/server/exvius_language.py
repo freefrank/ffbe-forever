@@ -1142,6 +1142,162 @@ load();
 """
 
 
+# The app's own settings screen (settings_v2.py, served at /settings2 inside the app's WebView) gets a
+# "Language" category and detail page. It is added to the HTML on its way out, so the page's own file can
+# change or be updated over the air without losing it. The page's fetch() reaches /api/language through
+# the app's bridge or over HTTP alike; links to other pages do not work in that WebView, so nothing links.
+SETTINGS_SNIPPET = r"""
+<style>
+  .lg-opt { cursor: pointer; }
+  .lg-opt .lg-chk { color: var(--accent, #0a84ff); font-size: 17px; font-weight: 600; visibility: hidden; }
+  .lg-opt.sel .lg-chk { visibility: visible; }
+  .lg-opt .val { font-size: 15px; }
+  .lg-bar { background: var(--cell2, #2c2c2e); border-radius: 3px; height: 6px; margin-top: 8px; overflow: hidden; }
+  .lg-bar div { background: var(--accent, #0a84ff); height: 6px; width: 0%; transition: width .3s; }
+</style>
+<script>
+(function () {
+  const root = document.getElementById('v-root'), box = document.querySelector('.container');
+  if (!root || !box || typeof go !== 'function' || document.getElementById('v-language')) return;
+  const ICON = '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17"/><path d="M12 3.5c2.4 2.6 3.5 5.4 3.5 8.5s-1.1 5.9-3.5 8.5c-2.4-2.6-3.5-5.4-3.5-8.5s1.1-5.9 3.5-8.5z"/></svg>';
+  const sec = document.createElement('div');
+  sec.className = 'sec';
+  sec.innerHTML = '<div class="group"><div class="cat" id="lg_cat">' + ICON +
+    '<div class="txt"><div class="t">Language / 語言</div><div class="s" id="s_language">English</div></div></div></div>';
+  const secs = root.querySelectorAll(':scope > .sec');
+  root.insertBefore(sec, secs.length > 1 ? secs[secs.length - 1] : null);
+  const view = document.createElement('div');
+  view.className = 'view';
+  view.id = 'v-language';
+  view.innerHTML =
+    '<div class="nav"><button class="back" onclick="back()">Settings</button></div>' +
+    '<h1>Language</h1><div class="sub">遊戲語言</div>' +
+    '<div class="sec"><h2>Game text / 遊戲文字</h2><div class="group" id="lg_list"><div class="empty">Loading...</div></div>' +
+    '<div class="desc">Names, menus, battle dialogue and story use the Global version\'s official translations. ' +
+    'The first switch downloads about 0.5 GB from the public FFBE archive on archive.org. Text added by FFBE-Forever stays English.<br>' +
+    '名稱、選單、戰鬥對話與劇情使用國際服官方譯文。第一次切換會從 archive.org 公開存檔下載約 0.5 GB。FFBE-Forever 新增的文字仍為英文。</div></div>' +
+    '<div class="sec" id="lg_prog" style="display:none"><h2>Progress / 進度</h2><div class="box">' +
+    '<div class="t" id="lg_ptext"></div><div class="m" id="lg_pitem"></div><div class="lg-bar"><div id="lg_pbar"></div></div></div></div>' +
+    '<div class="sec"><div class="group">' +
+    '<button class="btn-row" id="lg_apply">Apply / 套用</button>' +
+    '<button class="btn-row" id="lg_cancel" style="display:none">Cancel / 取消</button>' +
+    '<button class="btn-row red" id="lg_remove">Delete downloaded data… / 刪除下載資料…</button>' +
+    '</div><div class="desc" id="lg_result"></div>' +
+    '<div class="desc">Restart the game after a change: it reads its text when it starts.<br>切換後請重新啟動遊戲，遊戲啟動時才會載入文字。</div></div>';
+  box.appendChild(view);
+
+  const PHASES = {starting: 'Starting / 準備中', text: 'Text tables / 文字表', images: 'Images / 圖片',
+                  apply: 'Applying / 套用中', story: 'Story scenes / 劇情', revert: 'Restoring English / 還原英文',
+                  'revert-story': 'Restoring English story / 還原英文劇情'};
+  const el = id => document.getElementById(id);
+  let state = null, chosen = null, timer = null;
+  const toast = msg => { if (typeof showToast === 'function') showToast(msg); };
+  const label = code => ((state && state.languages || []).find(l => l.code === code) || {}).label || code;
+
+  async function call(method, payload) {
+    const res = await fetch('/api/language', {method, headers: {'Content-Type': 'application/json'},
+                                              body: payload === undefined ? undefined : JSON.stringify(payload)});
+    let body = {};
+    try { body = await res.json(); } catch (e) {}
+    if (!res.ok || body.error) throw new Error(body.error || ('HTTP ' + res.status));
+    return body;
+  }
+  function confirmIt(title, text, ok) {
+    if (typeof ask === 'function') return ask(title, text, {ok, red: true}).then(Boolean);
+    return Promise.resolve(window.confirm(title + '\n' + text));
+  }
+  function renderList() {
+    const list = el('lg_list');
+    list.innerHTML = '';
+    state.languages.forEach(l => {
+      const row = document.createElement('div');
+      row.className = 'row lg-opt' + (l.code === chosen ? ' sel' : '');
+      row.innerHTML = '<span class="lbl"></span><span><span class="val"></span> <span class="lg-chk">✓</span></span>';
+      row.querySelector('.lbl').textContent = l.label;
+      row.querySelector('.val').textContent = l.code === state.active ? 'Current / 目前' : '';
+      row.onclick = () => { if (!state.busy) { chosen = l.code; renderList(); } };
+      list.appendChild(row);
+    });
+  }
+  function render(s) {
+    state = s;
+    if (!s.available) {
+      el('s_language').textContent = 'Unavailable / 無法使用';
+      el('lg_list').innerHTML = '<div class="empty"></div>';
+      el('lg_list').firstChild.textContent = s.reason || 'Unavailable.';
+      ['lg_apply', 'lg_remove'].forEach(id => { el(id).disabled = true; });
+      return;
+    }
+    if (chosen === null) chosen = s.active;
+    const p = s.progress || {};
+    const pct = p.total ? Math.round(100 * p.done / p.total) : 0;
+    el('s_language').textContent = s.busy ? (PHASES[p.phase] || p.phase) + (p.total ? ' ' + pct + '%' : '')
+                                          : label(s.active);
+    renderList();
+    el('lg_prog').style.display = s.busy ? 'block' : 'none';
+    if (s.busy) {
+      el('lg_ptext').textContent = (PHASES[p.phase] || p.phase) + (p.total ? ' · ' + p.done + ' / ' + p.total : '');
+      el('lg_pitem').textContent = p.item || '';
+      el('lg_pbar').style.width = pct + '%';
+    }
+    let r = '';
+    if (p.phase === 'done') {
+      r = 'Done. Restart the game now. / 完成，請重新啟動遊戲。';
+      if (p.download_errors) r += ' ' + p.download_errors + ' downloads failed: press Apply again. / 部分下載失敗，請再按一次套用。';
+    } else if (p.phase === 'error') r = 'Failed / 失敗: ' + p.error;
+    else if (p.phase === 'cancelled') r = 'Cancelled. / 已取消。';
+    if (!s.busy && s.active !== 'en') {
+      r += ' ' + s.applied_files + ' files, ' + s.story_packs + ' story packs translated.';
+      if (s.stale) r += ' ' + s.stale + ' files changed since: press Apply again. / 有檔案已更新，請再按一次套用。';
+    }
+    el('lg_result').textContent = r.trim();
+    el('lg_apply').disabled = el('lg_remove').disabled = s.busy;
+    el('lg_cancel').style.display = s.busy ? 'flex' : 'none';
+    clearTimeout(timer);
+    if (s.busy) timer = setTimeout(load, 1500);
+  }
+  async function load() {
+    try { render(await call('GET')); }
+    catch (e) { el('s_language').textContent = 'Unavailable / 無法使用'; el('lg_result').textContent = String(e.message || e); }
+  }
+  async function act(payload) {
+    try { render(await call('POST', payload)); }
+    catch (e) { el('lg_result').textContent = String(e.message || e); toast(String(e.message || e)); }
+  }
+  el('lg_cat').onclick = () => { go('language'); load(); };
+  el('lg_apply').onclick = async () => {
+    if (!state || state.busy) return;
+    if (chosen === state.active && !(state.stale || (state.progress || {}).download_errors)) { toast('Already in use / 已在使用中'); return; }
+    if (chosen !== 'en' && !(state.prepared || {})[chosen] &&
+        !(await confirmIt('Download ' + label(chosen) + '?', 'About 0.5 GB from archive.org. Wi-Fi is best. / 從 archive.org 下載約 0.5 GB，建議使用 Wi-Fi。', 'Download'))) return;
+    act({action: 'set', language: chosen});
+  };
+  el('lg_cancel').onclick = () => act({action: 'cancel'});
+  el('lg_remove').onclick = async () => {
+    if (!state) return;
+    const code = chosen;
+    if (code === 'en' || code === state.active) { toast('Pick a language that is not in use. / 請選擇未使用的語言。'); return; }
+    if (await confirmIt('Delete ' + label(code) + ' data?', 'Its downloaded files are removed. / 刪除此語言的下載資料。', 'Delete'))
+      act({action: 'remove', language: code});
+  };
+  load();
+})();
+</script>
+"""
+
+
+def inject_settings(html: str) -> str:
+    """The settings page with the Language category added (the app's /settings2 page only)."""
+    try:
+        if 'id="v-root"' in html and 'function go(' in html and 'v-language' not in html:
+            at = html.rfind('</body>')
+            if at != -1:
+                return html[:at] + SETTINGS_SNIPPET + html[at:]
+    except Exception:   # noqa: BLE001 - the settings page must always render
+        pass
+    return html
+
+
 def handle_http(handler) -> None:
     """GET /language (the page), GET/POST /api/language (status and actions)."""
     if handler.command == 'GET' and handler.path.split('?')[0].rstrip('/') == '/language':

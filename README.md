@@ -42,7 +42,7 @@ No root, ADB, or computer is required to configure your experience:
    * **Mailbox Dispatcher**: Instantly send custom bundles of Lapis, Gil, Summon Tickets, or King Metal Minituars straight to your in-game mailbox.
 
 ### 5. Game Language Option
-* Switch the game to any language of the original Global client (繁體中文, 한국어, Français, Deutsch, Español, ภาษาไทย, Bahasa Indonesia) from the dashboard's **Game Language** card.
+* Switch the game to any language of the original Global client (繁體中文, 한국어, Français, Deutsch, Español, ภาษาไทย, Bahasa Indonesia) from the app's System settings (**Language / 語言**), or the dashboard's **Game Language** card.
 * The official translations are downloaded once (about 0.5 GB) from the public end-of-service archive on archive.org. English is restored exactly. See [docs/LANGUAGES.md](docs/LANGUAGES.md) ([简体中文](docs/LANGUAGES.zh-CN.md)).
 
 ### 6. Modern Hardware & Android 16 Support

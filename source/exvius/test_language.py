@@ -353,5 +353,34 @@ class HttpTests(unittest.TestCase):
             self.assertEqual(handler.code, 400)
 
 
+class SettingsPageTests(unittest.TestCase):
+    V2 = ('<html><body><div class="container"><div class="view on" id="v-root"></div></div>'
+          '<script>function go(n) {}</script></body></html>')
+
+    def test_category_is_added_to_the_app_settings_page(self):
+        page = language.inject_settings(self.V2)
+        self.assertIn("view.id = 'v-language'", page)
+        self.assertLess(page.index('v-language'), page.index('</body>'))
+        self.assertEqual(language.inject_settings(page), page)   # only once
+
+    def test_other_pages_are_unchanged(self):
+        old = '<html><body><header></header></body></html>'
+        self.assertEqual(language.inject_settings(old), old)
+        self.assertIsNone(language.inject_settings(None))   # never raises
+
+    def test_build_hook_matches_both_settings_servers(self):
+        import importlib.util
+        script = Path(__file__).resolve().parents[2] / 'scripts/build_language_apk.py'
+        spec = importlib.util.spec_from_file_location('build_language_apk', script)
+        build = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(build)
+        for name in ('get_page_html', 'get_settings_html'):
+            line = f"            content = {name}().encode('utf-8')\n"
+            patched = build.SETTINGS_LINE.sub(lambda m: build.SETTINGS_HOOK.format(**m.groupdict()), line)
+            self.assertEqual(patched.split('#')[0].rstrip(),
+                             f"            content = __import__('exvius_language').inject_settings({name}())"
+                             ".encode('utf-8')")
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -469,7 +469,7 @@ class Handler(BaseHTTPRequestHandler):
     def _serve_settings_html(self):
         try:
             from settings_ui import get_settings_html
-            content = get_settings_html().encode('utf-8')
+            content = __import__('exvius_language').inject_settings(get_settings_html()).encode('utf-8')   # FFBE-Forever language option
             self.send_response(200)
             self.send_header('Content-Type', 'text/html; charset=utf-8')
             self.send_header('Cache-Control', 'no-store')

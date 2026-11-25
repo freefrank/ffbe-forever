@@ -2,8 +2,10 @@
 
 [简体中文](LANGUAGES.zh-CN.md)
 
-The dashboard (`http://localhost:8080`) has a **Game Language** card. It switches the game between
-English and the other languages of the original Global client: 繁體中文, 한국어, Français, Deutsch,
+In the app, open the System settings (Forever System Settings) and choose **Language / 語言**. The
+browser dashboard (`http://localhost:8080`) has the same option as a **Game Language** card, which opens
+`/language`. Either one switches the game between English and the other languages of the original
+Global client: 繁體中文, 한국어, Français, Deutsch,
 Español, ภาษาไทย and Bahasa Indonesia.
 
 ## How it works
@@ -43,8 +45,10 @@ python scripts/build_language_apk.py --base FFBE-Forever.apk --out out/FFBE-Fore
 ```
 
 It adds `exvius_language.py`, `client_manifest.py` and the archive index to `assets/chaquopy/app.imy`.
-It also adds two route hooks to the APK's `capture_server.py`, the start-up hook to `android_game.py`
-and a dashboard link to `settings_ui.py`, then aligns and signs the APK. Set `KEYSTORE_PASSWORD` in the
+It also adds two route hooks to the APK's `capture_server.py` and a third that adds the Language
+category to the settings page it serves (the app's WebView opens `/settings2`, from `settings_v2.py`;
+the category is added to the HTML on its way out, so that file stays as it is). It adds the start-up
+hook to `android_game.py` and a dashboard link to `settings_ui.py`, then aligns and signs the APK. Set `KEYSTORE_PASSWORD` in the
 environment. The GitHub Actions workflow `build-language-apk.yml` does the same with the
 `KEYSTORE_BASE64` and `KEYSTORE_PASSWORD` secrets, and publishes a release.
 
@@ -53,7 +57,7 @@ official app: uninstall that first (back up your save). The game data then downl
 
 ## For maintainers
 
-- `source/server/exvius_language.py` holds the merge, the CPK patch, apply and revert, the start-up repair and the `/api/language` handler.
+- `source/server/exvius_language.py` holds the merge, the CPK patch, apply and revert, the start-up repair, the `/api/language` handler and the settings-page category (`inject_settings`).
 - `source/server/content/language_archive_index.json` lists the archive files used. Rebuild it with `python source/exvius/build_language_index.py`.
 - The text-table keys are read on the phone from the installed `libgame.so`, which is identical to the original (`client_manifest.py`).
 - `source/exvius/test_language.py` covers the merge, the CPK patch and the apply/revert round trip with synthetic data.

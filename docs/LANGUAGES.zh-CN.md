@@ -2,7 +2,7 @@
 
 [English](LANGUAGES.md)
 
-控制面板（`http://localhost:8080`）上有一个 **Game Language / 遊戲語言** 卡片。可以在英文和原版国际服的其他语言之间切换：繁體中文、한국어、Français、Deutsch、Español、ภาษาไทย、Bahasa Indonesia。
+在 App 里打开系统设置（Forever System Settings），选 **Language / 語言**。浏览器控制面板（`http://localhost:8080`）上也有同样的 **Game Language / 遊戲語言** 卡片，点开是 `/language` 页面。两处都可以在英文和原版国际服的其他语言之间切换：繁體中文、한국어、Français、Deutsch、Español、ภาษาไทย、Bahasa Indonesia。
 
 ## 原理
 
@@ -40,7 +40,8 @@ python scripts/build_language_apk.py --base FFBE-Forever.apk --out out/FFBE-Fore
 
 脚本会做这些事：
 - 往 `assets/chaquopy/app.imy` 里加入 `exvius_language.py`、`client_manifest.py` 和存档索引；
-- 在 APK 自带的 `capture_server.py` 里加两条路由，在 `android_game.py` 里加启动钩子，在 `settings_ui.py` 里加控制面板入口；
+- 在 APK 自带的 `capture_server.py` 里加两条路由，再加一处钩子，把「Language」分类加进它返回的设置页（App 的 WebView 打开的是 `/settings2`，即 `settings_v2.py`；分类是在 HTML 输出时加上的，不改这个文件）；
+- 在 `android_game.py` 里加启动钩子，在 `settings_ui.py` 里加控制面板入口；
 - 对齐并签名。
 
 签名前要先在环境变量里设置 `KEYSTORE_PASSWORD`。GitHub Actions 工作流 `build-language-apk.yml` 做同样的事，用 `KEYSTORE_BASE64` 和 `KEYSTORE_PASSWORD` 两个 secret，并发布 release。
@@ -49,7 +50,7 @@ APK 用你自己的密钥签名，不是官方签名，Android 不允许直接�
 
 ## 维护说明
 
-- `source/server/exvius_language.py`：合并、CPK 修改、应用和还原、启动修复，以及 `/api/language` 接口。
+- `source/server/exvius_language.py`：合并、CPK 修改、应用和还原、启动修复、`/api/language` 接口，以及设置页里的语言分类（`inject_settings`）。
 - `source/server/content/language_archive_index.json`：用到的存档文件清单，用 `python source/exvius/build_language_index.py` 重新生成。
 - 文本表密钥在手机上从已安装的 `libgame.so` 读取，它和原版完全相同（`client_manifest.py`）。
 - `source/exvius/test_language.py`：用合成数据测试合并、CPK 修改和应用/还原的往返。

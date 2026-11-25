@@ -5,7 +5,8 @@ The released APK's Python bundle (`assets/chaquopy/app.imy`) is newer than this 
 `main`, so it is not replaced. Only the language feature is grafted onto it:
 
 * new modules: `exvius_language.py`, `client_manifest.py`, `content/language_archive_index.json`;
-* two one-line hooks in the APK's own `capture_server.py` (`/language`, `/api/language`);
+* two one-line hooks in the APK's own `capture_server.py` (`/language`, `/api/language`), and one that
+  adds the Language category to the settings page it serves (the app opens `/settings2`);
 * the start-up repair hook in its `android_game.py`;
 * a link card on its dashboard (`settings_ui.py`), if the anchor is there.
 
@@ -52,6 +53,10 @@ LINK = ('  </header>\n\n'
         '    <div style="font-size:12px; color:#94a3b8">English, 繁體中文, 한국어, Français, Deutsch, Español, '
         'ภาษาไทย, Bahasa Indonesia</div>\n'
         '  </a>\n')
+# Every settings page leaves through this line; the language category is added on the way out.
+SETTINGS_LINE = re.compile(r"^(?P<i>[ \t]+)content = (?P<f>get_page_html|get_settings_html)\(\)\.encode\('utf-8'\)\n", re.M)
+SETTINGS_HOOK = ("{i}content = __import__('exvius_language').inject_settings({f}())"
+                 ".encode('utf-8')   # FFBE-Forever language option\n")
 SIGNATURE = re.compile(r'^META-INF/(MANIFEST\.MF|[^/]+\.(SF|RSA|DSA|EC))$')
 
 
@@ -71,10 +76,16 @@ def patch_bundle(old):
         if name not in names:
             raise SystemExit(f'{name} is not in the APK bundle (compiled or missing); cannot add hooks.')
     server = source.read('capture_server.py').decode('utf-8')
-    if 'exvius_language' not in server:
+    if "handle_http(self)" not in server:
         server = insert_after(server, GET_ANCHOR, GET_HOOK, 'capture_server.py do_GET')
         server = insert_after(server, POST_ANCHOR, POST_HOOK, 'capture_server.py do_POST')
         notes.append('capture_server.py: /language and /api/language routes')
+    if 'inject_settings(' not in server:
+        found = SETTINGS_LINE.findall(server)
+        if len(found) != 1:
+            raise SystemExit(f'capture_server.py: expected one settings page line, found {len(found)}')
+        server = SETTINGS_LINE.sub(lambda m: SETTINGS_HOOK.format(**m.groupdict()), server, count=1)
+        notes.append('capture_server.py: Language category on the settings page')
     replaced['capture_server.py'] = server.encode('utf-8')
     game = source.read('android_game.py').decode('utf-8')
     if 'exvius_language' not in game:
