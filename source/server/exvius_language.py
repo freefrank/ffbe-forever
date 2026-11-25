@@ -531,18 +531,56 @@ def _stat(path: Path):
     return [st.st_size, st.st_mtime_ns]
 
 
+PROC_MAPS = '/proc/self/maps'
+
+
+def _app_paths() -> tuple[list, list]:
+    """(libgame.so candidates, APK files) of this app. Python runs inside the game's process, so its memory
+    map names the installed APK and, once the game has loaded it, libgame.so. Java is only a fallback: the
+    bridge's `context` field is not there in every release."""
+    libraries, apks = [], []
+    try:
+        maps = Path(PROC_MAPS).read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        maps = ''
+    for line in maps.splitlines():
+        parts = line.split(None, 5)
+        path = parts[5].strip() if len(parts) == 6 else ''
+        if path.endswith('/libgame.so'):
+            libraries.append(Path(path))
+        elif path.endswith('.apk') and path.startswith('/data/'):
+            apks.append(Path(path))
+    try:
+        from java import jclass  # Chaquopy, on the device only
+        app = jclass('android.app.ActivityThread').currentApplication()
+        info = app.getApplicationInfo()
+        libraries.append(Path(str(info.nativeLibraryDir)) / 'libgame.so')
+        apks.append(Path(str(info.sourceDir)))
+    except Exception:   # noqa: BLE001 - not on a device, or the API is hidden
+        pass
+    apks = list(dict.fromkeys(apks))
+    for apk in apks:
+        libraries += [apk.parent / 'lib' / 'arm64' / 'libgame.so', apk.parent / 'lib' / 'arm' / 'libgame.so']
+    return list(dict.fromkeys(libraries)), apks
+
+
 def _device_libgame() -> bytes:
     override = os.environ.get('FFBE_LIBGAME')
     if override:
         return Path(override).read_bytes()
-    from java import jclass  # Chaquopy, on the device only
-    info = jclass('com.exvius.local.LocalGameBridge').context.getApplicationInfo()
-    library = Path(str(info.nativeLibraryDir)) / 'libgame.so'
-    if library.is_file():
-        return library.read_bytes()
+    libraries, apks = _app_paths()
+    for library in libraries:
+        if library.is_file():
+            return library.read_bytes()
     import zipfile
-    with zipfile.ZipFile(str(info.sourceDir)) as archive:
-        return archive.read('lib/arm64-v8a/libgame.so')
+    for apk in apks:
+        try:
+            with zipfile.ZipFile(str(apk)) as archive:
+                return archive.read('lib/arm64-v8a/libgame.so')
+        except (OSError, KeyError, zipfile.BadZipFile):
+            continue
+    raise FileNotFoundError('libgame.so was not found (looked in ' +
+                            ', '.join(str(p) for p in libraries + apks) + ')')
 
 
 def device_text_keys() -> dict[str, str]:

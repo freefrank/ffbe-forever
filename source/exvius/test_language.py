@@ -13,6 +13,7 @@ import struct
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 PROJECT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PROJECT / 'source/server'))
@@ -351,6 +352,50 @@ class HttpTests(unittest.TestCase):
             handler = FakeHandler('GET', address='10.0.0.2')
             language.handle_http(handler)
             self.assertEqual(handler.code, 400)
+
+
+class DeviceLibraryTests(unittest.TestCase):
+    """libgame.so is found from the process memory map, extracted or still inside the APK."""
+
+    def setUp(self):
+        self.folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.folder)
+        self.addCleanup(setattr, language, 'PROC_MAPS', language.PROC_MAPS)
+        os.environ.pop('FFBE_LIBGAME', None)
+        self.app = self.folder / 'data' / 'app' / 'pkg-1'
+        self.app.mkdir(parents=True)
+        self.apk = self.app / 'base.apk'
+        import zipfile
+        with zipfile.ZipFile(self.apk, 'w') as archive:
+            archive.writestr('lib/arm64-v8a/libgame.so', b'from-apk')
+        language.PROC_MAPS = str(self.folder / 'maps')
+
+    def maps(self, *paths):
+        Path(language.PROC_MAPS).write_text(''.join(
+            f'7000000000-7000001000 r--p 00000000 fd:01 {n} {p}\n' for n, p in enumerate(paths)), encoding='utf-8')
+
+    def test_library_inside_the_apk(self):
+        with unittest.mock.patch.object(language, '_app_paths', return_value=([], [self.apk])):
+            self.assertEqual(language._device_libgame(), b'from-apk')
+
+    def test_extracted_library_wins(self):
+        (self.app / 'lib' / 'arm64').mkdir(parents=True)
+        (self.app / 'lib' / 'arm64' / 'libgame.so').write_bytes(b'extracted')
+        libraries = [self.app / 'lib' / 'arm64' / 'libgame.so']
+        with unittest.mock.patch.object(language, '_app_paths', return_value=(libraries, [self.apk])):
+            self.assertEqual(language._device_libgame(), b'extracted')
+
+    def test_maps_parsing(self):
+        self.maps('/data/app/pkg-1/base.apk', '/data/app/pkg-1/lib/arm64/libgame.so', '/system/framework/x.apk')
+        libraries, apks = language._app_paths()
+        self.assertEqual(apks, [Path('/data/app/pkg-1/base.apk')])
+        self.assertEqual(libraries[0], Path('/data/app/pkg-1/lib/arm64/libgame.so'))
+        self.assertIn(Path('/data/app/pkg-1/lib/arm/libgame.so'), libraries)
+
+    def test_nothing_found(self):
+        self.maps()
+        with self.assertRaises(FileNotFoundError):
+            language._device_libgame()
 
 
 class SettingsPageTests(unittest.TestCase):
