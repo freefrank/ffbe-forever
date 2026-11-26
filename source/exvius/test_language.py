@@ -493,6 +493,56 @@ class ServerTextTests(unittest.TestCase):
             language.reply_hook({'R17unt2e': [{'15Y3fBmF': '{}'}]}, 'CQ4jTm2F')
             self.assertIs(module._page, patched)   # wrapped once
 
+    def test_banner_names_translate_piece_by_piece(self):
+        text = language.server_text()
+        self.assertEqual(text.line('Summer 2018 — Kefka & Golbez', True), '2018 夏日 — 凱夫卡＆高貝扎')
+        self.assertEqual(text.line('Kefka (Unknown) Step-Up', True), '凱夫卡（Unknown）階段召喚')
+        self.assertEqual(text.line('Kefka (Unknown) Step-Up'), 'Kefka (Unknown) Step-Up')   # whole or nothing
+        self.assertEqual(text.line('Rename'), '重新命名')
+        self.assertEqual(text.line('Banner 3 of 120'), '第 3 個卡池（共 120 個）')
+        self.assertEqual(text.line('2016-07-08 · Kefka, Golbez Featured Summon'), '2016-07-08 · 凱夫卡、高貝扎 精選召喚')
+        self.assertEqual(text.line('11 draws. Cost: 5000 lapis.'), '11 抽。消耗：5000 寶石。')
+
+    def test_app_pages_are_translated_and_get_the_script(self):
+        page = ('<html><head><title>Summon Rates</title><style>p{color:red}</style></head><body>'
+                '<h1>Settings &amp; more</h1><button title="Remove unit">Rename</button>'
+                '<input placeholder="Access key"><script>var s = "Rename";</script><p>Kefka</p>'
+                '<p>Players own this text</p></body></html>')
+        out = language.localize_page(page)
+        self.assertIn('<title>召喚機率</title>', out)
+        self.assertIn('title="移除兵員">重新命名</button>', out)
+        self.assertIn('placeholder="存取金鑰"', out)
+        self.assertIn('var s = "Rename";', out)            # scripts are left alone
+        self.assertIn('<p>凱夫卡</p>', out)
+        self.assertIn('<p>Players own this text</p>', out)
+        self.assertIn('<h1>Settings &amp; more</h1>', out)
+        self.assertEqual(out.count('id="lg-i18n"'), 1)
+        self.assertEqual(language.localize_page(out), out)
+        self.manager.state['active'] = 'en'
+        self.assertEqual(language.localize_page(page), page)
+
+    def test_page_script_lookups(self):
+        import urllib.parse
+        query = urllib.parse.quote(json.dumps(['Rename', 'Nothing here', '重新命名']))
+        handler = FakeHandler('GET', path='/api/language?t=' + query)
+        language.handle_http(handler)
+        self.assertEqual(handler.reply()['translations'], {'Rename': '重新命名'})
+
+    def test_archive_menus_are_translated(self):
+        module = type(sys)('android_game')
+        module.summon_archive = lambda game, selection='': json.dumps(
+            {'groups': [{'id': 'season1', 'label': 'Season 1'}], 'names': {'1': 'Kefka Featured Summon'},
+             'explanations': {'1': 'Summon 11 reward(s). The button shows the cost. See Drop Rates for the reward list.'},
+             'custom_target_name': 'Select in Drop Rates (Locked)'})
+        with unittest.mock.patch.dict(sys.modules, {'android_game': module}):
+            language._patch_menus()
+            language._patch_menus()   # wrapped once
+            result = json.loads(module.summon_archive(None))
+        self.assertEqual(result['groups'][0], {'id': 'season1', 'label': '第 1 季'})
+        self.assertEqual(result['names'], {'1': '凱夫卡 精選召喚'})
+        self.assertTrue(result['explanations']['1'].startswith('召喚 11 個報酬'))
+        self.assertEqual(result['custom_target_name'], '在「出現機率」中選擇（未設定）')
+
     def test_build_hook_follows_the_reply_chain(self):
         import importlib.util
         script = Path(__file__).resolve().parents[2] / 'scripts/build_language_apk.py'

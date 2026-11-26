@@ -26,13 +26,20 @@ rewrites those English files on the phone, and every change can be undone:
 - **Data updates.** If an update replaces a translated file, the new English file is kept. The next start translates it again in the background.
 - **Delete Downloaded Language Data** removes a language's files once it is no longer active.
 
-## Announcements and mail
+## Announcements, mail, banners and app pages
 
-With 繁體中文 active, the announcements board, its detail pages and the mailbox are translated as the
-server sends them. Unit and event names come from the game's own Chinese tables, and the fixed sentences
-(rates, cost, dates, gift messages) from templates in `exvius_language.py`. The save keeps English, and
-client text keys such as `SG_DAILY_LOGIN_TITLE` are never changed. Images with English text in them stay
-English. Other languages show these texts in English.
+With 繁體中文 active, these are translated too:
+
+- The announcements board, its detail pages and the mailbox, as the server sends them.
+- Summon banner names and descriptions in the summon and event archive menus.
+- The app's System settings, the browser dashboard and the summon drop-rate page.
+
+Unit, item, area and banner names come from the game's own Chinese tables. Fixed sentences (rates, cost,
+dates, gift messages) use templates in `exvius_language.py`, and the app pages use
+`content/language_ui.json`. Pages are translated as they are served, and a small script translates the
+text they write later. The save keeps English, and client text keys such as `SG_DAILY_LOGIN_TITLE` are
+never changed. Community banner names that the game's tables don't have, images with English text, and
+player-written text stay English. Other languages show these texts in English.
 
 ## The game's own Options language
 
@@ -60,7 +67,8 @@ python scripts/build_language_apk.py --base FFBE-Forever.apk --out out/FFBE-Fore
 
 It adds `exvius_language.py`, `client_manifest.py` and the archive index to `assets/chaquopy/app.imy`.
 It also adds two route hooks to the APK's `capture_server.py`, one after the reply transform chain
-that translates announcements and mail (`reply_hook`), and one that adds the Language
+that translates announcements and mail (`reply_hook`), one that translates the in-game pages the
+server builds (`localize_page`), and one that adds the Language
 category to the settings page it serves (the app's WebView opens `/settings2`, from `settings_v2.py`;
 the category is added to the HTML on its way out, so that file stays as it is). It adds the start-up
 hook to `android_game.py` and a dashboard link to `settings_ui.py`, then aligns and signs the APK. Set `KEYSTORE_PASSWORD` in the

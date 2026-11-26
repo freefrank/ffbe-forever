@@ -665,6 +665,7 @@ class Handler(BaseHTTPRequestHandler):
             if html is None:
                 self.send_error(404, 'Local content unavailable')
                 return
+            html = __import__('exvius_language').localize_page(html)   # FFBE-Forever language option
             data = html.encode('utf-8')
             self.send_response(200)
             self.send_header('Content-Type', 'text/html; charset=utf-8')

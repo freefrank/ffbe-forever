@@ -1084,6 +1084,7 @@ def boot(native_root, work_root) -> LanguageManager | None:
         active = MANAGER.state.get('active')
         if active and active in LANGUAGES:
             MANAGER.start(active)   # picks up packs a data update added or replaced
+        _patch_menus()
     except Exception as exc:
         print(f'language: boot failed ({exc!r})', flush=True)
     return MANAGER
@@ -1098,8 +1099,9 @@ def boot(native_root, work_root) -> LanguageManager | None:
 NOTICE_TAGS = ('tN8f0PSB', 'R17unt2e', '3BI1xSGW', 'VKA5urE1', 'oUk10RXm', 'fzm3je8p')   # NoticeMstResponse kinds 0-5
 NOTICE_CAPTION = '15Y3fBmF'          # a JSON object keyed by language code
 MAIL_GROUP, MAIL_TITLE, MAIL_MESSAGE = 'qja26wHb', 'fbcj5Aq9', 'Wk1v6upb'   # UserMailInfoResponse
-# Retail tables whose English -> translation pairs name things: units, areas, items, and the general UI text.
-NAME_TABLES = {'sZE3Lhgj': '3IfWAnJ3', '4qiOcmtJ': 'FhWJxFlW', 'VhkhtvDn': 'xDkegMbe', '0ThfQQWd': 's9E34w78'}
+# Retail tables whose English -> translation pairs name things: units, areas, items, the general UI text
+NAME_TABLES = {'sZE3Lhgj': '3IfWAnJ3', '4qiOcmtJ': 'FhWJxFlW', 'VhkhtvDn': 'xDkegMbe', '0ThfQQWd': 's9E34w78',
+               'ZJz5QwAy': 'Ab2Kb6yJ'}   # ... and F_TEXT_GACHA (banner names)
 MONTHS = {m: n for n, m in enumerate(('January', 'February', 'March', 'April', 'May', 'June', 'July', 'August',
                                       'September', 'October', 'November', 'December'), 1)}
 
@@ -1107,7 +1109,6 @@ ZH_NAMES = {'Lenna': '蕾娜'}   # names the retail table does not pair with thi
 ZH_TEXT = {
     # announcements (event_notices.json)
     'Demons Unleashed!': '惡魔解放！',
-    'Expedition - Into the Abyss': '遠征 - 深淵之中',
     'Rate up (each featured unit):': '機率提升（每位精選角色）：',
     # mail
     'Daily Login Lapis': '每日登入寶石',
@@ -1135,11 +1136,35 @@ ZH_TEXT = {
 }
 
 
+UI_TEXT_FILE = HERE / 'content' / 'language_ui.json'   # {"zh-Hant": {English: translation}}: app pages, menus
+_UI_TEXT = {}
+# Banner names join names with these; each piece is translated on its own.
+_PIECES = re.compile(r'( — | – | - | · |, | & | / |: | \(|\) ?|\[|\] ?)')
+_PIECE_JOIN = {', ': '、', ' & ': '＆', ': ': '：', ' (': '（', ')': '）', ') ': '）', '[': '［', ']': '］', '] ': '］'}
+_SUFFIXES = (('Featured Summon', '精選召喚'), ('Step-Up Summon', '階段召喚'), ('Ticket Summon', '召喚券召喚'),
+             ('Summon', '召喚'), ('Step-Up', '階段召喚'), ('Ticket', '召喚券'), ('Banner', '卡池'))
+_SEASONS = {'Spring': '春季', 'Summer': '夏日', 'Autumn': '秋季', 'Fall': '秋季', 'Winter': '冬季',
+            'Halloween': '萬聖節', 'Christmas': '聖誕節', 'Holiday': '節日', 'New Year': '新年',
+            "Valentine's": '情人節', 'Valentine': '情人節', 'Anniversary': '週年'}
+
+
+def ui_text(code: str = 'zh-Hant') -> dict:
+    if code not in _UI_TEXT:
+        try:
+            _UI_TEXT[code] = {_norm(k): v for k, v in
+                              json.loads(UI_TEXT_FILE.read_text(encoding='utf-8')).get(code, {}).items()}
+        except (OSError, ValueError) as exc:
+            print(f'language: no UI text ({exc})', flush=True)
+            _UI_TEXT[code] = {}
+    return _UI_TEXT[code]
+
+
 class ServerText:
     """English -> Traditional Chinese for server-written lines; a line it cannot translate is returned as is."""
 
-    def __init__(self, phrases: dict):
+    def __init__(self, phrases: dict, ui: dict | None = None):
         self.phrases = phrases
+        self.ui = ui if ui is not None else ui_text()
 
     def name(self, english: str):
         english = _norm(english)
@@ -1149,19 +1174,62 @@ class ServerText:
         parts = [self.name(part) for part in listed.split(', ')]
         return '、'.join(parts) if all(parts) else None
 
-    def line(self, text: str) -> str:
+    def _piece(self, piece: str):
+        """One piece of a banner-like name: a name, a season/year, or a name with a summon suffix."""
+        if not re.search('[A-Za-z]', piece):
+            return piece
+        found = self.ui.get(piece) or ZH_TEXT.get(piece)
+        if found:
+            return found
+        match = re.fullmatch(r'(.*?) ?(\d{4})', piece)
+        if match and match[1] in _SEASONS:
+            return f'{match[2]} {_SEASONS[match[1]]}'
+        for english, chinese in _SUFFIXES:
+            if piece == english:
+                return chinese
+        found = self.name(piece)
+        if found:
+            return found
+        for english, chinese in _SUFFIXES:
+            if piece.endswith(' ' + english):
+                head = self._piece(piece[:-len(english) - 1])
+                return head and f'{head} {chinese}'
+        return None
+
+    def pieces(self, text: str, partial: bool = False):
+        """Translate a name made of joined pieces. All pieces must translate unless `partial`."""
+        parts = _PIECES.split(text)
+        out, done, missing = [], False, False
+        for number, part in enumerate(parts):
+            if number % 2:
+                out.append(_PIECE_JOIN.get(part, part))
+                continue
+            translated = self._piece(part) if part else part
+            if translated is None:
+                missing = True
+                out.append(part)
+            else:
+                done = done or translated != part
+                out.append(translated)
+        if not done or (missing and not partial):
+            return None
+        return ''.join(out)
+
+    def line(self, text: str, partial: bool = False) -> str:
         if not isinstance(text, str) or not text.strip():
             return text
         clean = _norm(text)
         if clean in ZH_TEXT:
             return ZH_TEXT[clean]
+        if clean in self.ui:   # "" drops English that a page already shows in Chinese beside it
+            return self.ui[clean]
         for pattern, build in _ZH_PATTERNS:
             match = pattern.match(clean)
             if match:
                 out = build(self, match)
                 if out:
                     return out
-        return self.name(clean) or text
+        return self.name(clean) or self.pieces(clean, partial) or text
 
 
 def _live_from(match):
@@ -1182,7 +1250,54 @@ _ZH_PATTERNS = [(re.compile(p), f) for p, f in (
     (r'^([\d,]+) bonus Lapis for logging in today, on top of the calendar reward\.$',
      lambda t, m: f'今日登入額外贈送 {m[1]} 寶石（另計登入獎勵）。'),
     (r'^([^:]+): (\d★ .+)\.$', lambda t, m: (t.name(m[1]) or '') and f'{t.name(m[1])}：{m[2]}。'),
+    # app pages (System settings, the dashboard, the drop-rate page) and the archive menus
+    (r'^\(?Banner (\d+) of (\d+)\)?$', lambda t, m: f'第 {m[1]} 個卡池（共 {m[2]} 個）'),
+    (r'^Banner (\d+) of (\d+) · (.+)$', lambda t, m: f'第 {m[1]} 個卡池（共 {m[2]} 個） · {m[3]}'),
+    (r'^Last played (.+) · (.+)$', lambda t, m: f'上次遊玩：{m[1]} · {m[2]}'),
+    (r'^Release Date: (.+) \| Draws: (\d+)$', lambda t, m: f'推出日期：{t.line(m[1])}｜抽數：{m[2]}'),
+    (r'^Rank (\d+) · tap to change name$', lambda t, m: f'級別 {m[1]} · 點一下修改名稱'),
+    (r'^Following community · banner (\d+)$', lambda t, m: f'正在跟隨社群 · 第 {m[1]} 個卡池'),
+    (r'^Following \(banner (\d+)\)$', lambda t, m: f'正在跟隨（第 {m[1]} 個卡池）'),
+    (r'^Community is on banner (\d+)$', lambda t, m: f'社群目前在第 {m[1]} 個卡池'),
+    (r'^Lapis ×([\d.]+) · (\d+) daily$', lambda t, m: f'寶石 ×{m[1]} · 每日 {m[2]}'),
+    (r'^Version (.+)$', lambda t, m: f'版本 {m[1]}'),
+    (r'^(\d+) backups?$', lambda t, m: f'{m[1]} 個備份'),
+    (r'^Day (\d+) of ([\d.]+)$', lambda t, m: f'第 {m[1]} 天（共 {m[2]} 天）'),
+    (r'^Next: (.+) in (.+)$', lambda t, m: f'下一個：{t.line(m[1], True)}，還有 {m[2]}'),
+    (r'^• (.+) \((.+)\)$', lambda t, m: f'• {t.line(m[1], True)}（{t.line(m[2])}）'),
+    (r'^(\d{4}-\d{2}-\d{2}) · (.+)$', lambda t, m: f'{m[1]} · {t.line(m[2], True)}'),
+    (r'^Beta key accepted\. You are on beta banner (\d+)(?: \(next in (.+)\))?\.$',
+     lambda t, m: f'測試金鑰已接受。你目前在測試版第 {m[1]} 個卡池' + (f'（下一個還有 {m[2]}）' if m[2] else '') + '。'),
+    (r'^Could not reach the schedule: (.+)$', lambda t, m: f'無法取得時程：{m[1]}'),
+    (r'^Error saving: (.+)$', lambda t, m: f'儲存失敗：{m[1]}'),
+    (r'^Error sending gift: (.+)$', lambda t, m: f'發送禮物失敗：{m[1]}'),
+    (r'^Sent (.+) to mailbox!$', lambda t, m: f'已將 {t.line(m[1])} 送到禮物箱！'),
+    (r'^Could not send (.+) \(is a save loaded\?\)$', lambda t, m: f'無法發送 {t.line(m[1])}（是否已載入存檔？）'),
+    (r'^Not an era code \(should start with (.+)\)$', lambda t, m: f'這不是時代代碼（應以 {m[1]} 開頭）'),
+    (r'^(.+) will be removed\. This cannot be undone\.$', lambda t, m: f'將刪除 {m[1]}，無法復原。'),
+    (r"^([\d,]+) Lapis held\. Good thing it's free\.$", lambda t, m: f'持有 {m[1]} 寶石。還好是免費的。'),
+    (r'^Lifetime earned: (.+) · Lifetime spent: (.+)$', lambda t, m: f'累計獲得：{m[1]} · 累計花費：{m[2]}'),
+    (r'^(\d+) draws\. Cost: (.+)\.$', lambda t, m: f'{m[1]} 抽。消耗：{_cost(t, m[2])}。'),
+    (r'^(\d+) guaranteed reward\(s\) of rarity (\d+) or higher\.$', lambda t, m: f'確保 {m[1]} 個稀有度 {m[2]} 以上的報酬。'),
+    (r'^Guaranteed unit: (.+)\.$', lambda t, m: f'確保兵員：{t.line(m[1], True)}。'),
+    (r'^(\d+) guaranteed (.+)$', lambda t, m: f'確保 {m[1]} 個{t.line(m[2], True)}'),
+    (r'^Step (\d+)$', lambda t, m: f'STEP {m[1]}'),
+    (r'^Summon (\d+) reward\(s\)\. The button shows the cost\. See Drop Rates for the reward list\.$',
+     lambda t, m: f'召喚 {m[1]} 個報酬。按鈕上會顯示消耗。報酬一覽請看「出現機率」。'),
+    (r"^(\d+)-step summon\. Review each step's contents above\.$", lambda t, m: f'{m[1]} 階段召喚。請查看上方各階段的內容。'),
+    (r'^(.+) \(ALL ([\d.]+)%\)$', lambda t, m: (t.name(m[1]) or '') and f'{t.name(m[1])}（全體 {m[2]}%）'),
+    (r'^(.+) x(\d+)$', lambda t, m: (t.name(m[1]) or '') and f'{t.name(m[1])} x{m[2]}'),
 )]
+
+
+def _cost(text, cost):
+    match = re.fullmatch(r'([\d,]+) (.+)', cost)
+    if match:
+        return f'{match[1]} {text.line(match[2], True)}'
+    match = re.fullmatch(r'1 ticket from (.+)', cost)
+    if match:
+        return '以下任一召喚券 1 張：' + text.line(match[1], True)
+    return text.line(cost, True)
 
 _SERVER_TEXT = {}
 _SERVER_TEXT_LOCK = threading.Lock()
@@ -1309,6 +1424,160 @@ def reply_hook(spec, reply_id=None):
             _SERVER_TEXT_WARNED.add(reply_id)
             print(f'language: reply {reply_id} kept English ({exc!r})', flush=True)
         return spec
+
+
+# -- app pages (System settings, the dashboard, the summon drop-rate page) and the archive menus --
+
+_TAG = re.compile(r'(<!--.*?-->|<script\b.*?</script\s*>|<style\b.*?</style\s*>|<textarea\b.*?</textarea\s*>|<[^>]*>)',
+                  re.S | re.I)
+_ATTR = re.compile(r'''(\s(?:placeholder|title|aria-label)=)(["'])(.*?)\2''', re.S | re.I)
+WANTED = re.compile('[A-Za-z]{2}')
+HAN = re.compile('[㐀-鿿]')
+
+
+def translate_strings(strings, partial: bool = False) -> dict:
+    """{English: translation} for the strings the active language translates (others are left out)."""
+    text = server_text()
+    out = {}
+    if text is None:
+        return out
+    for value in strings:
+        if isinstance(value, str) and WANTED.search(value) and not HAN.search(value) and len(value) <= 600:
+            translated = text.line(value, partial)
+            if translated != value:
+                out[value] = translated
+    return out
+
+
+def translate_html(html: str) -> str:
+    """Translate an HTML page's text and its placeholder/title attributes; scripts and styles are left alone."""
+    text = server_text()
+    if text is None:
+        return html
+    import html as markup
+
+    def attr(match):
+        value = markup.unescape(match[3])
+        new = text.line(value) if WANTED.search(value) and not HAN.search(value) else value
+        return match[1] + match[2] + markup.escape(new, quote=True) + match[2] if new != value else match[0]
+
+    parts = _TAG.split(html)
+    for number, part in enumerate(parts):
+        if number % 2:
+            if part.startswith('<') and not part.startswith(('<script', '<style', '<!--', '<textarea')) \
+                    and ('placeholder' in part or 'title' in part or 'aria-label' in part):
+                parts[number] = _ATTR.sub(attr, part)
+            continue
+        core = part.strip()
+        if not core or not WANTED.search(core) or HAN.search(core):
+            continue
+        value = markup.unescape(core)
+        new = text.line(value)
+        if new != value:
+            parts[number] = part.replace(core, markup.escape(new, quote=False), 1)
+    return ''.join(parts)
+
+
+# Translates text the page's own scripts write later: unknown strings are asked from /api/language?t=[...].
+I18N_SNIPPET = r"""
+<script id="lg-i18n">
+(function () {
+  if (window.__lgI18n) return; window.__lgI18n = true;
+  var known = {}, asked = {}, queue = [], timer = null, busy = false;
+  var ATTRS = ['placeholder', 'title', 'aria-label'];
+  function want(s) { return s && s.length <= 600 && /[A-Za-z]{2}/.test(s) && !/[㐀-鿿]/.test(s); }
+  function skip(el) { return !el || /^(SCRIPT|STYLE|TEXTAREA|INPUT|CODE)$/.test(el.nodeName) || el.isContentEditable; }
+  function look(s, apply) {
+    var key = s.trim();
+    if (!want(key)) return;
+    if (known.hasOwnProperty(key)) { if (known[key] !== key) apply(s.replace(key, known[key])); return; }
+    if (!asked[key]) { asked[key] = true; queue.push(key); }
+  }
+  function visit(root) {
+    var walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null), node;
+    while ((node = walker.nextNode())) {
+      if (skip(node.parentNode)) continue;
+      (function (n) { look(n.nodeValue, function (v) { n.nodeValue = v; }); })(node);
+    }
+    var els = root.querySelectorAll ? root.querySelectorAll('[placeholder],[title],[aria-label],input[type=button],input[type=submit]') : [];
+    for (var i = 0; i < els.length; i++) (function (el) {
+      ATTRS.concat(el.type === 'button' || el.type === 'submit' ? ['value'] : []).forEach(function (a) {
+        var v = el.getAttribute(a); if (v) look(v, function (t) { el.setAttribute(a, t); });
+      });
+    })(els[i]);
+    flush();
+  }
+  function flush() {
+    if (busy || !queue.length) return;
+    busy = true;
+    var batch = queue.splice(0, 60);
+    fetch('/api/language?t=' + encodeURIComponent(JSON.stringify(batch))).then(function (r) { return r.json(); })
+      .then(function (j) {
+        var got = (j && j.translations) || {};
+        batch.forEach(function (k) { known[k] = got.hasOwnProperty(k) ? got[k] : k; });
+        busy = false; visit(document.body);
+      }).catch(function () { batch.forEach(function (k) { known[k] = k; }); busy = false; });
+  }
+  function later() { if (timer) return; timer = setTimeout(function () { timer = null; visit(document.body); }, 60); }
+  function start() {
+    visit(document.body);
+    new MutationObserver(later).observe(document.body, {childList: true, subtree: true, characterData: true,
+                                                      attributes: true, attributeFilter: ATTRS});
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start); else start();
+})();
+</script>
+"""
+
+
+def localize_page(html):
+    """An app page in the active language: its text now, and a script for the text it writes later."""
+    try:
+        if not isinstance(html, str) or server_text() is None or 'id="lg-i18n"' in html:
+            return html
+        html = translate_html(html)
+        at = html.rfind('</body>')
+        return html[:at] + I18N_SNIPPET + html[at:] if at != -1 else html + I18N_SNIPPET
+    except Exception as exc:   # noqa: BLE001 - the page must always render
+        print(f'language: page kept English ({exc!r})', flush=True)
+        return html
+
+
+_MENU_KEYS = ('label', 'name', 'custom_target_name')
+
+
+def _menu_value(text: ServerText, value, key=None):
+    if isinstance(value, dict):
+        if key in ('names', 'explanations'):
+            return {k: text.line(v, True) if isinstance(v, str) else v for k, v in value.items()}
+        return {k: _menu_value(text, v, k) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_menu_value(text, v, key) for v in value]
+    if isinstance(value, str) and key in _MENU_KEYS:
+        return text.line(value, True)
+    return value
+
+
+def _patch_menus():
+    """Wrap android_game's summon and event archive menus (the app's native lists) to translate their labels."""
+    module = sys.modules.get('android_game')
+    for name in ('summon_archive', 'event_archive'):
+        original = getattr(module, name, None)
+        if original is None or getattr(original, '_language', False):
+            continue
+
+        def wrapped(*args, _original=original, **kwargs):
+            result = _original(*args, **kwargs)
+            try:
+                text = server_text()
+                if text is not None and isinstance(result, str):
+                    return json.dumps(_menu_value(text, json.loads(result)))
+            except Exception as exc:   # noqa: BLE001 - the menu must still open
+                print(f'language: menu kept English ({exc!r})', flush=True)
+            return result
+
+        wrapped._language = True
+        setattr(module, name, wrapped)
 
 
 PAGE = """<!DOCTYPE html>
@@ -1508,7 +1777,8 @@ SETTINGS_SNIPPET = r"""
     } else if (p.phase === 'error') r = 'Failed / 失敗: ' + p.error;
     else if (p.phase === 'cancelled') r = 'Cancelled. / 已取消。';
     if (!s.busy && s.active !== 'en') {
-      r += ' ' + s.applied_files + ' files, ' + s.story_packs + ' story packs translated.';
+      r += ' ' + s.applied_files + ' files, ' + s.story_packs + ' story packs translated. / 已翻譯 ' +
+           s.applied_files + ' 個檔案、' + s.story_packs + ' 個劇情包。';
       if (s.stale) r += ' ' + s.stale + ' files changed since: press Apply again. / 有檔案已更新，請再按一次套用。';
     }
     el('lg_result').textContent = r.trim();
@@ -1548,15 +1818,15 @@ SETTINGS_SNIPPET = r"""
 
 
 def inject_settings(html: str) -> str:
-    """The settings page with the Language category added (the app's /settings2 page only)."""
+    """The settings page with the Language category added (the app's /settings2 page only), in the active language."""
     try:
         if 'id="v-root"' in html and 'function go(' in html and 'v-language' not in html:
             at = html.rfind('</body>')
             if at != -1:
-                return html[:at] + SETTINGS_SNIPPET + html[at:]
+                html = html[:at] + SETTINGS_SNIPPET + html[at:]
     except Exception:   # noqa: BLE001 - the settings page must always render
         pass
-    return html
+    return localize_page(html)
 
 
 def handle_http(handler) -> None:
@@ -1574,7 +1844,13 @@ def handle_http(handler) -> None:
     try:
         if handler.client_address[0] not in ('127.0.0.1', '::1'):
             raise PermissionError('Local access only.')
-        if MANAGER is None:
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(handler.path).query)
+        if handler.command == 'GET' and 't' in query:   # the page translator's lookups
+            strings = json.loads(query['t'][0])
+            if not isinstance(strings, list) or len(strings) > 100:
+                raise ValueError('Bad translation request.')
+            result = {'translations': translate_strings(strings)}
+        elif MANAGER is None:
             result = {'available': False, 'reason': 'The language option runs inside the Android app.'}
         else:
             if handler.command == 'POST':

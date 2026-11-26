@@ -18,6 +18,7 @@ on:
       - source/server/exvius_language.py
       - source/server/client_manifest.py
       - source/server/content/language_archive_index.json
+      - source/server/content/language_ui.json
       - scripts/build_language_apk.py
       - .github/workflows/build-language-apk.yml
 

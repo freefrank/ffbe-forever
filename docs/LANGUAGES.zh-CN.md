@@ -21,9 +21,15 @@
 - **数据更新**：数据更新覆盖了已翻译的文件时，保留新的英文文件，下次启动时在后台重新翻译。
 - **删除数据**：「Delete Downloaded Language Data」可以删除不再使用的语言数据。
 
-## 公告和邮件
+## 公告、邮件、卡池和 App 页面
 
-切换到繁體中文后，公告列表、公告详情页和邮件会在服务端发出时翻译。角色和活动名称取自游戏自带的中文表，固定句子（概率、消耗、日期、礼物说明）用 `exvius_language.py` 里的模板。存档仍保存英文，`SG_DAILY_LOGIN_TITLE` 这类客户端文本键不会改动。图片里的英文保持不变。其他语言下这些文字仍是英文。
+切换到繁體中文后，下面这些也会翻译：
+
+- 公告列表、公告详情页和邮件，在服务端发出时翻译。
+- 召唤和活动存档菜单里的卡池名称和说明。
+- App 的系统设置、浏览器控制台和召唤出现概率页面。
+
+兵员、道具、地区和卡池名称取自游戏自带的中文表。固定句子（概率、消耗、日期、礼物说明）用 `exvius_language.py` 里的模板，App 页面用 `content/language_ui.json`。页面在发出时翻译，之后页面脚本新写入的文字由一段小脚本翻译。存档仍保存英文，`SG_DAILY_LOGIN_TITLE` 这类客户端文本键不会改动。游戏表里没有的社区卡池名称、图片里的英文和玩家自己写的文字保持英文。其他语言下这些文字仍是英文。
 
 ## 游戏自带的选项语言
 
@@ -47,7 +53,7 @@ python scripts/build_language_apk.py --base FFBE-Forever.apk --out out/FFBE-Fore
 
 脚本会做这些事：
 - 往 `assets/chaquopy/app.imy` 里加入 `exvius_language.py`、`client_manifest.py` 和存档索引；
-- 在 APK 自带的 `capture_server.py` 里加两条路由；在回复处理链之后加一处钩子，翻译公告和邮件（`reply_hook`）；再加一处钩子，把「Language」分类加进它返回的设置页（App 的 WebView 打开的是 `/settings2`，即 `settings_v2.py`；分类是在 HTML 输出时加上的，不改这个文件）；
+- 在 APK 自带的 `capture_server.py` 里加两条路由；在回复处理链之后加一处钩子，翻译公告和邮件（`reply_hook`）；再加一处钩子，翻译服务端生成的游戏内页面（`localize_page`）；再加一处钩子，把「Language」分类加进它返回的设置页（App 的 WebView 打开的是 `/settings2`，即 `settings_v2.py`；分类是在 HTML 输出时加上的，不改这个文件）；
 - 在 `android_game.py` 里加启动钩子，在 `settings_ui.py` 里加控制面板入口；
 - 对齐并签名。
 
