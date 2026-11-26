@@ -38,7 +38,8 @@ Unit, item, area and banner names come from the game's own Chinese tables. Fixed
 dates, gift messages) use templates in `exvius_language.py`, and the app pages use
 `content/language_ui.json`. Pages are translated as they are served, and a small script translates the
 text they write later. The save keeps English, and client text keys such as `SG_DAILY_LOGIN_TITLE` are
-never changed. Community banner names that the game's tables don't have, images with English text, and
+never changed. Banner and event names the game's tables don't have (community banners, monthly
+archives, series names) are translated in `content/language_ui.json`. Images with English text and
 player-written text stay English. Other languages show these texts in English.
 
 ## The game's own Options language

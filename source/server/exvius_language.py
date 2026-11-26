@@ -1104,6 +1104,7 @@ NAME_TABLES = {'sZE3Lhgj': '3IfWAnJ3', '4qiOcmtJ': 'FhWJxFlW', 'VhkhtvDn': 'xDke
                'ZJz5QwAy': 'Ab2Kb6yJ'}   # ... and F_TEXT_GACHA (banner names)
 MONTHS = {m: n for n, m in enumerate(('January', 'February', 'March', 'April', 'May', 'June', 'July', 'August',
                                       'September', 'October', 'November', 'December'), 1)}
+_MONTHS3 = {m[:3]: n for m, n in MONTHS.items()}
 
 ZH_NAMES = {'Lenna': '蕾娜'}   # names the retail table does not pair with this English
 ZH_TEXT = {
@@ -1178,12 +1179,29 @@ class ServerText:
         """One piece of a banner-like name: a name, a season/year, or a name with a summon suffix."""
         if not re.search('[A-Za-z]', piece):
             return piece
+        piece = piece.replace('‎', '').replace('‏', '').strip()
         found = self.ui.get(piece) or ZH_TEXT.get(piece)
         if found:
             return found
         match = re.fullmatch(r'(.*?) ?(\d{4})', piece)
         if match and match[1] in _SEASONS:
             return f'{match[2]} {_SEASONS[match[1]]}'
+        if match and match[1][:3] in _MONTHS3 and match[1] in (match[1][:3], match[1][:3] + '.') + tuple(MONTHS):
+            return f'{match[2]}年{_MONTHS3[match[1][:3]]}月'
+        match = re.fullmatch(r'Batch (\d+)', piece)
+        if match:
+            return f'第 {match[1]} 批'
+        match = re.fullmatch(r'(.+?) (?:Part|Batch) (\d+)', piece)
+        if match:
+            head = self._piece(match[1])
+            return head and f'{head} 第 {match[2]} 彈'
+        match = re.fullmatch(r'7★ Release Special', piece)
+        if match:
+            return '★7 解放特別篇'
+        match = re.fullmatch(r'(.+?) Arrives(!?)', piece)
+        if match:
+            head = self._piece(match[1])
+            return head and f'{head}登場' + ('！' if match[2] else '')
         for english, chinese in _SUFFIXES:
             if piece == english:
                 return chinese

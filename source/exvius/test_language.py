@@ -502,6 +502,12 @@ class ServerTextTests(unittest.TestCase):
         self.assertEqual(text.line('Banner 3 of 120'), '第 3 個卡池（共 120 個）')
         self.assertEqual(text.line('2016-07-08 · Kefka, Golbez Featured Summon'), '2016-07-08 · 凱夫卡、高貝扎 精選召喚')
         self.assertEqual(text.line('11 draws. Cost: 5000 lapis.'), '11 抽。消耗：5000 寶石。')
+        self.assertEqual(text.line('Apr 2018 — Final Fantasy Brave Exvius, Dragon Quest, Final Fantasy X'),
+                         '2018年4月 — FFBE、勇者鬥惡龍、FF X')
+        self.assertEqual(text.line('7★ Release Special Part 12'), '★7 解放特別篇 第 12 彈')
+        self.assertEqual(text.line("International Women's Day (Batch 2)"), '國際婦女節（第 2 批）')
+        self.assertEqual(text.line('Kefka Arrives!'), '凱夫卡登場！')
+        self.assertEqual(text.line('5★ TYPE SUMMON (Magic/Tank Type)'), '★5 類型召喚（魔法／坦克型）')
 
     def test_app_pages_are_translated_and_get_the_script(self):
         page = ('<html><head><title>Summon Rates</title><style>p{color:red}</style></head><body>'
