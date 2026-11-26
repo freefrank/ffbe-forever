@@ -21,13 +21,20 @@
 - **数据更新**：数据更新覆盖了已翻译的文件时，保留新的英文文件，下次启动时在后台重新翻译。
 - **删除数据**：「Delete Downloaded Language Data」可以删除不再使用的语言数据。
 
+## 公告和邮件
+
+切换到繁體中文后，公告列表、公告详情页和邮件会在服务端发出时翻译。角色和活动名称取自游戏自带的中文表，固定句子（概率、消耗、日期、礼物说明）用 `exvius_language.py` 里的模板。存档仍保存英文，`SG_DAILY_LOGIN_TITLE` 这类客户端文本键不会改动。图片里的英文保持不变。其他语言下这些文字仍是英文。
+
+## 游戏自带的选项语言
+
+Global 客户端的选项菜单只能在 English 和 中文 之间切换（`P_GS_ACTIVE_LANGUAGES`）。在那里选中文后，客户端会改读单独的 `zh` 文件、版本表和下载列表，而本项目的修复只做在英文文件上。所以这个选项保持英文，请改用系统设置里的 **Language / 語言**。
+
 ## 仍是英文的部分
 
-- 官方表里没有的文本，比如本项目自己的活动、卡池和提示。
+- 官方表里没有的文本，比如本项目自己的活动、卡池和提示（公告和邮件除外，见上文）。
 - 从 Memorial 补回的剧情，这些包里只有英文。
 - APK 内少量启动文字（`assets/localized_texts/*/0ThfQQWd.csv`）。
 - 控制面板和日志里由服务端显示的名称。服务端逻辑按英文名匹配，所以不改服务端的表。
-- `P_GS_ACTIVE_LANGUAGES` 保持 `en`，客户端继续使用英文路径。
 
 ## 构建 APK
 
@@ -40,7 +47,7 @@ python scripts/build_language_apk.py --base FFBE-Forever.apk --out out/FFBE-Fore
 
 脚本会做这些事：
 - 往 `assets/chaquopy/app.imy` 里加入 `exvius_language.py`、`client_manifest.py` 和存档索引；
-- 在 APK 自带的 `capture_server.py` 里加两条路由，再加一处钩子，把「Language」分类加进它返回的设置页（App 的 WebView 打开的是 `/settings2`，即 `settings_v2.py`；分类是在 HTML 输出时加上的，不改这个文件）；
+- 在 APK 自带的 `capture_server.py` 里加两条路由；在回复处理链之后加一处钩子，翻译公告和邮件（`reply_hook`）；再加一处钩子，把「Language」分类加进它返回的设置页（App 的 WebView 打开的是 `/settings2`，即 `settings_v2.py`；分类是在 HTML 输出时加上的，不改这个文件）；
 - 在 `android_game.py` 里加启动钩子，在 `settings_ui.py` 里加控制面板入口；
 - 对齐并签名。
 
@@ -50,7 +57,7 @@ APK 用你自己的密钥签名，不是官方签名，Android 不允许直接�
 
 ## 维护说明
 
-- `source/server/exvius_language.py`：合并、CPK 修改、应用和还原、启动修复、`/api/language` 接口，以及设置页里的语言分类（`inject_settings`）。
+- `source/server/exvius_language.py`：合并、CPK 修改、应用和还原、启动修复、`/api/language` 接口，设置页里的语言分类（`inject_settings`），以及公告和邮件的翻译（`reply_hook`）。
 - `source/server/content/language_archive_index.json`：用到的存档文件清单，用 `python source/exvius/build_language_index.py` 重新生成。
 - 文本表密钥在手机上从已安装的 `libgame.so` 读取，它和原版完全相同（`client_manifest.py`）。
 - `source/exvius/test_language.py`：用合成数据测试合并、CPK 修改和应用/还原的往返。

@@ -33,6 +33,7 @@ from pathlib import Path
 import re
 import shutil
 import struct
+import sys
 import threading
 import time
 import traceback
@@ -1086,6 +1087,228 @@ def boot(native_root, work_root) -> LanguageManager | None:
     except Exception as exc:
         print(f'language: boot failed ({exc!r})', flush=True)
     return MANAGER
+
+
+# ---------------------------------------------------------------- server text ----------------------------------
+# The announcements board and the mailbox carry text the server writes (forever_notices.py, the gift mails), so the
+# game's tables never translate it. It is translated here, on the way out, while Traditional Chinese is active:
+# names through the game's own tables (the archive copies `prepare` keeps in its cache), fixed sentences through
+# the templates below. Nothing is stored; the save keeps English. Client text keys (`SG_...`) are never touched.
+
+NOTICE_TAGS = ('tN8f0PSB', 'R17unt2e', '3BI1xSGW', 'VKA5urE1', 'oUk10RXm', 'fzm3je8p')   # NoticeMstResponse kinds 0-5
+NOTICE_CAPTION = '15Y3fBmF'          # a JSON object keyed by language code
+MAIL_GROUP, MAIL_TITLE, MAIL_MESSAGE = 'qja26wHb', 'fbcj5Aq9', 'Wk1v6upb'   # UserMailInfoResponse
+# Retail tables whose English -> translation pairs name things: units, areas, items, and the general UI text.
+NAME_TABLES = {'sZE3Lhgj': '3IfWAnJ3', '4qiOcmtJ': 'FhWJxFlW', 'VhkhtvDn': 'xDkegMbe', '0ThfQQWd': 's9E34w78'}
+MONTHS = {m: n for n, m in enumerate(('January', 'February', 'March', 'April', 'May', 'June', 'July', 'August',
+                                      'September', 'October', 'November', 'December'), 1)}
+
+ZH_NAMES = {'Lenna': '蕾娜'}   # names the retail table does not pair with this English
+ZH_TEXT = {
+    # announcements (event_notices.json)
+    'Demons Unleashed!': '惡魔解放！',
+    'Expedition - Into the Abyss': '遠征 - 深淵之中',
+    'Rate up (each featured unit):': '機率提升（每位精選角色）：',
+    # mail
+    'Daily Login Lapis': '每日登入寶石',
+    'Farplane Bug Compensation': '異界錯誤補償',
+    'Sorry for the Farplane cutscene loop. Here are 100 Lapis.': '異界過場動畫重複播放的問題造成不便，敬請見諒。致贈 100 寶石。',
+    'Standard Mogcake Recipe': '標準莫古蛋糕食譜',
+    'The Festival of the Autumn Moon is on! Here is the Standard Mogcake Pack. Gather ingredients in battle, '
+    'craft mogcakes and trade them to King Mog.':
+        '中秋節慶開跑！致贈標準莫古蛋糕組合。在戰鬥中收集材料、製作莫古蛋糕，再拿去和莫古王交換吧。',
+    'Pre-register Reward': '事前登錄獎勵',
+    'Thank you for pre-registering! Here is Magitek Armor Terra.': '感謝您的事前登錄！致贈魔導兵器蒂娜。',
+    'Daily Mogcake': '每日莫古蛋糕',
+    'Festival of the Autumn Moon: a free mogcake for logging in today.': '中秋節慶：今日登入免費贈送莫古蛋糕。',
+    'Daily Mogcake Ingredients': '每日莫古蛋糕材料',
+    "Festival of the Autumn Moon: today's ingredients, enough for one Premium recipe.":
+        '中秋節慶：今日的材料，足夠製作一份高級食譜。',
+    'Master card returned': '大師卡已退還',
+    'The removed master card is attached.': '附上已移除的大師卡。',
+    'Adventurer Rewards': '冒險者獎勵',
+    'Special Fusion Bonus': '特別合成獎勵',
+    '8th Anniversary Ticket': '8週年召喚券',
+    'A 10+1 summon ticket for the 8th anniversary. Spend it on the 8th Anniversary 10+1 Ticket Summon.':
+        '8週年紀念的10+1連召喚券。請在「8週年 10+1連召喚券召喚」中使用。',
+    'Event Gift': '活動禮物',
+}
+
+
+class ServerText:
+    """English -> Traditional Chinese for server-written lines; a line it cannot translate is returned as is."""
+
+    def __init__(self, phrases: dict):
+        self.phrases = phrases
+
+    def name(self, english: str):
+        english = _norm(english)
+        return ZH_NAMES.get(english) or self.phrases.get(english)
+
+    def names(self, listed: str):
+        parts = [self.name(part) for part in listed.split(', ')]
+        return '、'.join(parts) if all(parts) else None
+
+    def line(self, text: str) -> str:
+        if not isinstance(text, str) or not text.strip():
+            return text
+        clean = _norm(text)
+        if clean in ZH_TEXT:
+            return ZH_TEXT[clean]
+        for pattern, build in _ZH_PATTERNS:
+            match = pattern.match(clean)
+            if match:
+                out = build(self, match)
+                if out:
+                    return out
+        return self.name(clean) or text
+
+
+def _live_from(match):
+    month = MONTHS.get(match[1])
+    return f'開放期間：{match[3]}年{month}月{match[2]}日起，至下一個精選召喚開始為止。' if month else None
+
+
+_ZH_PATTERNS = [(re.compile(p), f) for p, f in (
+    (r'^(.+) Featured Summon$', lambda t, m: (t.names(m[1]) or '') and t.names(m[1]) + ' 精選召喚'),
+    (r'^Featured units: (.+)\.$', lambda t, m: (t.names(m[1]) or '') and f'精選角色：{t.names(m[1])}。'),
+    (r'^Rate up, for each featured unit: (.+)\.$', lambda t, m: f'機率提升（每位精選角色）：{m[1]}。'),
+    (r'^Rate up, all featured units together: (.+)\.$', lambda t, m: f'機率提升（全部精選角色合計）：{m[1]}。'),
+    (r'^Summon rates by rarity: (.+)\.$', lambda t, m: f'各稀有度召喚機率：{m[1]}。'),
+    (r'^Cost: ([\d,]+) Lapis for 1 summon, or ([\d,]+) Lapis for 11 summons\.$',
+     lambda t, m: f'消耗：單次召喚 {m[1]} 寶石，11連召喚 {m[2]} 寶石。'),
+    (r'^Cost: ([\d,]+) Lapis for 1 summon\.$', lambda t, m: f'消耗：單次召喚 {m[1]} 寶石。'),
+    (r'^Live from ([A-Z][a-z]+) (\d{1,2}), (\d{4}) until the next featured summon\.$', lambda t, m: _live_from(m)),
+    (r'^([\d,]+) bonus Lapis for logging in today, on top of the calendar reward\.$',
+     lambda t, m: f'今日登入額外贈送 {m[1]} 寶石（另計登入獎勵）。'),
+    (r'^([^:]+): (\d★ .+)\.$', lambda t, m: (t.name(m[1]) or '') and f'{t.name(m[1])}：{m[2]}。'),
+)]
+
+_SERVER_TEXT = {}
+_SERVER_TEXT_LOCK = threading.Lock()
+_SERVER_TEXT_WARNED = set()
+
+
+def _phrases(manager: LanguageManager, archive: str) -> dict:
+    """{English: translation} from the retail name tables in the download cache (also saved beside it)."""
+    index = manager.index()['text'].get(archive, {})
+    sources = [(index[token][0], key) for token, key in NAME_TABLES.items() if token in index]
+    cache_dir = manager.work / 'cache' / archive
+    present = [(name, key) for name, key in sources if (cache_dir / name).is_file()]
+    signature = [[name, (cache_dir / name).stat().st_size] for name, _ in present]
+    saved_file = manager.work / f'server_text_{archive}.json'
+    saved = _read_json(saved_file) or {}
+    if saved.get('sources') == signature and isinstance(saved.get('phrases'), dict):
+        return saved['phrases']
+    phrases = {}
+    for name, key in present:
+        try:
+            pairs = table_translations((cache_dir / name).read_bytes(), key)
+        except (ValueError, UnicodeError, RuntimeError, OSError) as exc:
+            print(f'language: server text skips {name} ({exc})', flush=True)
+            continue
+        for english, translated in pairs.values():
+            english = _norm(english) if isinstance(english, str) else ''
+            if english and len(english) <= 80 and '<' not in english and isinstance(translated, str) \
+                    and translated.strip() and english not in phrases:
+                phrases[english] = translated.strip()
+    if present:
+        _write_json(saved_file, {'sources': signature, 'phrases': phrases})
+    return phrases
+
+
+def server_text() -> ServerText | None:
+    """The translator for the active language, or None when the server's English should stay."""
+    manager = MANAGER
+    if manager is None or manager.state.get('active') != 'zh-Hant':
+        return None
+    archive = LANGUAGES['zh-Hant']['archive']
+    with _SERVER_TEXT_LOCK:
+        if archive not in _SERVER_TEXT:
+            try:
+                phrases = _phrases(manager, archive)
+            except Exception as exc:   # names stay English; the templates still apply
+                print(f'language: server text names unavailable ({exc!r})', flush=True)
+                phrases = {}
+            if not phrases:
+                return ServerText({})   # not kept: the tables may be downloaded later
+            _SERVER_TEXT[archive] = ServerText(phrases)
+        return _SERVER_TEXT[archive]
+
+
+def _caption(text: ServerText, raw):
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        return raw
+    if not isinstance(value, dict) or not isinstance(value.get('en'), str):
+        return raw
+    translated = text.line(value['en'])
+    if translated == value['en']:
+        return raw
+    value = dict(value, en=translated, zh=translated)   # the list picks the client language, then "en"
+    return json.dumps(value, ensure_ascii=False, separators=(',', ':'))
+
+
+def _mail_row(text: ServerText, row):
+    if not isinstance(row, dict):
+        return row
+    title, message = row.get(MAIL_TITLE), row.get(MAIL_MESSAGE)
+    if not isinstance(title, str) or title.startswith('SG_'):   # client keys: the client matches them exactly
+        return row
+    out = dict(row)
+    out[MAIL_TITLE] = text.line(title)
+    if isinstance(message, str) and not message.strip().isdigit():
+        out[MAIL_MESSAGE] = text.line(message)
+    return out
+
+
+def _patch_notice_pages():
+    """Translate the announcement detail page (forever_notices builds it from the notice entry)."""
+    module = sys.modules.get('forever_notices')
+    page = getattr(module, '_page', None)
+    if page is None or getattr(page, '_language', False):
+        return
+
+    def _page(entry):
+        try:
+            text = server_text()
+            if text is not None and isinstance(entry, dict) and entry.get('text'):
+                entry = dict(entry, text=[text.line(str(line)) for line in entry['text']])
+        except Exception as exc:   # the page must still open
+            print(f'language: notice page kept English ({exc!r})', flush=True)
+        return page(entry)
+
+    _page._language = True
+    module._page = _page
+
+
+def reply_hook(spec, reply_id=None):
+    """Translate server-written announcement and mail text in a reply. Never raises; never mutates `spec`."""
+    try:
+        if not isinstance(spec, dict):
+            return spec
+        tags = [tag for tag in NOTICE_TAGS if isinstance(spec.get(tag), list) and spec[tag]]
+        mail = isinstance(spec.get(MAIL_GROUP), list) and spec[MAIL_GROUP]
+        if not tags and not mail:
+            return spec
+        text = server_text()
+        if text is None:
+            return spec
+        out = dict(spec)
+        for tag in tags:
+            out[tag] = [dict(row, **{NOTICE_CAPTION: _caption(text, row[NOTICE_CAPTION])})
+                        if isinstance(row, dict) and NOTICE_CAPTION in row else row for row in spec[tag]]
+        if tags:
+            _patch_notice_pages()
+        if mail:
+            out[MAIL_GROUP] = [_mail_row(text, row) for row in spec[MAIL_GROUP]]
+        return out
+    except Exception as exc:
+        if reply_id not in _SERVER_TEXT_WARNED:
+            _SERVER_TEXT_WARNED.add(reply_id)
+            print(f'language: reply {reply_id} kept English ({exc!r})', flush=True)
+        return spec
 
 
 PAGE = """<!DOCTYPE html>

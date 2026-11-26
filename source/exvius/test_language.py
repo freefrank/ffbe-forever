@@ -427,5 +427,88 @@ class SettingsPageTests(unittest.TestCase):
                              ".encode('utf-8')")
 
 
+class ServerTextTests(unittest.TestCase):
+    """Announcements and mail written by the server, translated on the way out while 繁體中文 is active."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        index = {'text': {'zh': {'sZE3Lhgj': ['Ver1_sZE3Lhgj.dat', 0]}}, 'sd': {}, 'en_sd': {}}
+        self.manager = language.LanguageManager(self.tmp / 'files', self.tmp / 'work', keys={}, index=index)
+        cache = self.manager.work / 'cache' / 'zh'
+        cache.mkdir(parents=True)
+        rows = ['MST_UNIT_NAME_1^Kefka^凱夫卡', 'MST_UNIT_NAME_2^Golbez^高貝扎', 'MST_UNIT_NAME_3^Chizuru^千鶴']
+        with unittest.mock.patch.object(sys.modules[__name__], 'KEY', language.NAME_TABLES['sZE3Lhgj']):
+            (cache / 'Ver1_sZE3Lhgj.dat').write_bytes(table(rows))
+        self.manager.state['active'] = 'zh-Hant'
+        patcher = unittest.mock.patch.object(language, 'MANAGER', self.manager)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        language._SERVER_TEXT.clear()
+        self.addCleanup(language._SERVER_TEXT.clear)
+
+    def test_banner_lines_use_the_game_names(self):
+        text = language.server_text()
+        self.assertEqual(text.line('Kefka, Golbez, Chizuru Featured Summon'), '凱夫卡、高貝扎、千鶴 精選召喚')
+        self.assertEqual(text.line('Kefka: 5★ 0.135% / 4★ 2.565%.'), '凱夫卡：5★ 0.135% / 4★ 2.565%。')
+        self.assertEqual(text.line('Cost: 500 Lapis for 1 summon, or 5,000 Lapis for 11 summons.'),
+                         '消耗：單次召喚 500 寶石，11連召喚 5,000 寶石。')
+        self.assertEqual(text.line('Live from July 8, 2016 until the next featured summon.'),
+                         '開放期間：2016年7月8日起，至下一個精選召喚開始為止。')
+        self.assertEqual(text.line('Daily Login Lapis'), '每日登入寶石')
+        self.assertEqual(text.line('Nobody, Kefka Featured Summon'), 'Nobody, Kefka Featured Summon')   # all or nothing
+
+    def test_reply_is_translated_without_touching_the_original(self):
+        caption = json.dumps({'en': 'Kefka, Golbez, Chizuru Featured Summon'})
+        spec = {'tN8f0PSB': [{'td06MKEX': '930000001', '15Y3fBmF': caption}],
+                'qja26wHb': [{'fbcj5Aq9': 'Daily Login Lapis', 'Wk1v6upb': 'Event Gift'},
+                             {'fbcj5Aq9': 'SG_DAILY_LOGIN_TITLE', 'Wk1v6upb': '3'},
+                             {'fbcj5Aq9': 'Adventurer Rewards', 'Wk1v6upb': '12'}]}
+        before = json.dumps(spec, sort_keys=True)
+        out = language.reply_hook(spec, 'CQ4jTm2F')
+        self.assertEqual(json.dumps(spec, sort_keys=True), before)   # authored replies are shared objects
+        title = json.loads(out['tN8f0PSB'][0]['15Y3fBmF'])
+        self.assertEqual(title, {'en': '凱夫卡、高貝扎、千鶴 精選召喚', 'zh': '凱夫卡、高貝扎、千鶴 精選召喚'})
+        self.assertEqual(out['qja26wHb'][0], {'fbcj5Aq9': '每日登入寶石', 'Wk1v6upb': '活動禮物'})
+        self.assertEqual(out['qja26wHb'][1], spec['qja26wHb'][1])   # the client's own key and day number
+        self.assertEqual(out['qja26wHb'][2], {'fbcj5Aq9': '冒險者獎勵', 'Wk1v6upb': '12'})
+
+    def test_other_languages_and_bad_replies_are_left_alone(self):
+        spec = {'qja26wHb': [{'fbcj5Aq9': 'Daily Login Lapis'}]}
+        self.manager.state['active'] = 'ko'
+        self.assertIs(language.reply_hook(spec, 'KQHpi0D7'), spec)
+        self.manager.state['active'] = 'zh-Hant'
+        self.assertEqual(language.reply_hook('raw', 'x'), 'raw')
+        broken = {'tN8f0PSB': [{'15Y3fBmF': 'not json'}, 'odd']}
+        self.assertEqual(language.reply_hook(broken, 'x'), broken)
+
+    def test_notice_page_text_is_translated(self):
+        module = type(sys)('forever_notices')
+        module._page = lambda entry: '|'.join(entry.get('text') or [])
+        with unittest.mock.patch.dict(sys.modules, {'forever_notices': module}):
+            language.reply_hook({'R17unt2e': [{'15Y3fBmF': json.dumps({'en': 'Event Gift'})}]}, 'CQ4jTm2F')
+            self.assertEqual(module._page({'text': ['Featured units: Kefka, Golbez.', 'Hello']}),
+                             '精選角色：凱夫卡、高貝扎。|Hello')
+            patched = module._page
+            language.reply_hook({'R17unt2e': [{'15Y3fBmF': '{}'}]}, 'CQ4jTm2F')
+            self.assertIs(module._page, patched)   # wrapped once
+
+    def test_build_hook_follows_the_reply_chain(self):
+        import importlib.util
+        script = Path(__file__).resolve().parents[2] / 'scripts/build_language_apk.py'
+        spec = importlib.util.spec_from_file_location('build_language_apk', script)
+        build = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(build)
+        source = ("        if missing_battle is None:\n"
+                  "            spec = reply_pipeline(spec, reply_id=reply_id, plaintext=plaintext,\n"
+                  "                                  mid=None if menu_resource else mid, spec_key=spec_key)\n"
+                  "        body = spec\n")
+        self.assertEqual(len(build.REPLY_LINE.findall(source)), 1)
+        patched = build.REPLY_LINE.sub(lambda m: m.group(0) + build.REPLY_HOOK.format(i=m['i']), source)
+        self.assertIn("spec_key)\n            spec = __import__('exvius_language').reply_hook(spec, reply_id)", patched)
+        import textwrap
+        compile(textwrap.dedent(patched), 'x', 'exec')
+
+
 if __name__ == '__main__':
     unittest.main()

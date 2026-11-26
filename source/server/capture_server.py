@@ -309,6 +309,7 @@ class Handler(BaseHTTPRequestHandler):
         if missing_battle is None:
             spec = reply_pipeline(spec, reply_id=reply_id, plaintext=plaintext,
                                   mid=None if menu_resource else mid, spec_key=spec_key)
+            spec = __import__('exvius_language').reply_hook(spec, reply_id)   # FFBE-Forever language option
         # NOTE: `json.dumps(None)` is the 4-char string "null" — an unconfigured endpoint must send NOTHING
         # (an empty body), not the literal null.
         body_plain = spec if isinstance(spec, str) else (None if spec is None else json.dumps(spec))

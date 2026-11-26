@@ -5,8 +5,9 @@ The released APK's Python bundle (`assets/chaquopy/app.imy`) is newer than this 
 `main`, so it is not replaced. Only the language feature is grafted onto it:
 
 * new modules: `exvius_language.py`, `client_manifest.py`, `content/language_archive_index.json`;
-* two one-line hooks in the APK's own `capture_server.py` (`/language`, `/api/language`), and one that
-  adds the Language category to the settings page it serves (the app opens `/settings2`);
+* two one-line hooks in the APK's own `capture_server.py` (`/language`, `/api/language`), one that
+  adds the Language category to the settings page it serves (the app opens `/settings2`), and one after
+  the reply transform chain that translates server-written announcements and mail;
 * the start-up repair hook in its `android_game.py`;
 * a link card on its dashboard (`settings_ui.py`), if the anchor is there.
 
@@ -57,6 +58,11 @@ LINK = ('  </header>\n\n'
 SETTINGS_LINE = re.compile(r"^(?P<i>[ \t]+)content = (?P<f>get_page_html|get_settings_html)\(\)\.encode\('utf-8'\)\n", re.M)
 SETTINGS_HOOK = ("{i}content = __import__('exvius_language').inject_settings({f}())"
                  ".encode('utf-8')   # FFBE-Forever language option\n")
+# Every game reply leaves the transform chain through this statement; server-written announcement and mail text
+# is translated right after it.
+REPLY_LINE = re.compile(r"^(?P<i>[ \t]+)spec = reply_pipeline\((?:[^()]|\([^()]*\))*\)\n", re.M)
+REPLY_HOOK = ("{i}spec = __import__('exvius_language').reply_hook(spec, reply_id)"
+              "   # FFBE-Forever language option\n")
 SIGNATURE = re.compile(r'^META-INF/(MANIFEST\.MF|[^/]+\.(SF|RSA|DSA|EC))$')
 
 
@@ -86,6 +92,12 @@ def patch_bundle(old):
             raise SystemExit(f'capture_server.py: expected one settings page line, found {len(found)}')
         server = SETTINGS_LINE.sub(lambda m: SETTINGS_HOOK.format(**m.groupdict()), server, count=1)
         notes.append('capture_server.py: Language category on the settings page')
+    if 'reply_hook(' not in server:
+        found = REPLY_LINE.findall(server)
+        if len(found) != 1:
+            raise SystemExit(f'capture_server.py: expected one reply_pipeline statement, found {len(found)}')
+        server = REPLY_LINE.sub(lambda m: m.group(0) + REPLY_HOOK.format(i=m['i']), server, count=1)
+        notes.append('capture_server.py: announcement and mail text in the chosen language')
     replaced['capture_server.py'] = server.encode('utf-8')
     game = source.read('android_game.py').decode('utf-8')
     if 'exvius_language' not in game:
