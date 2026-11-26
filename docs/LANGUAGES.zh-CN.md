@@ -6,7 +6,7 @@
 
 ## 简体中文
 
-国际服本身没有简体中文。**简体中文**与繁體中文使用同一份存档下载，在手机上转换：文本表、剧情、公告、邮件、卡池名称和 App 页面都会转换。转换使用 OpenCC 的台湾繁体到大陆简体规则（先转词组，如 記憶體 → 内存，再转单字；词典在 `source/server/content/opencc/`，Apache License 2.0），然后用 `content/language_ui.json` 里的 `zh-Hans-terms` 表替换大陆写法不同的人名和游戏用语。图片里的文字仍是繁体。在繁體中文和简体中文之间切换不会重新下载。
+国际服本身没有简体中文。**简体中文**与繁體中文使用同一份存档下载，在手机上转换：文本表、剧情、公告、邮件、卡池名称和 App 页面都会转换。转换使用 OpenCC 的台湾繁体到大陆简体规则（先转词组，如 記憶體 → 内存，再转单字；词典在 `source/server/content/opencc/`，Apache License 2.0），然后用 `content/language_ui.json` 里的 `zh-Hans-terms` 表替换大陆版（2019 年）写法不同的人名，例如 萨菲罗斯、赛西尔。大陆版其余用词基本沿用台版，所以这张表很短（对照的是 [灰机 wiki FFBE 站](https://wiki.biligame.com/ffbe1)）。图片里的文字仍是繁体。在繁體中文和简体中文之间切换不会重新下载。
 
 ## 原理
 

@@ -1177,15 +1177,15 @@ ZH_TEXT = {
     'Daily Login Lapis': '每日登入寶石',
     'Farplane Bug Compensation': '異界錯誤補償',
     'Sorry for the Farplane cutscene loop. Here are 100 Lapis.': '異界過場動畫重複播放的問題造成不便，敬請見諒。致贈 100 寶石。',
-    'Standard Mogcake Recipe': '標準莫古蛋糕食譜',
+    'Standard Mogcake Recipe': '莫古月餅普通食譜',
     'The Festival of the Autumn Moon is on! Here is the Standard Mogcake Pack. Gather ingredients in battle, '
     'craft mogcakes and trade them to King Mog.':
-        '中秋節慶開跑！致贈標準莫古蛋糕組合。在戰鬥中收集材料、製作莫古蛋糕，再拿去和莫古王交換吧。',
+        '中秋節慶開跑！致贈莫古月餅普通禮盒。在戰鬥中收集材料、製作莫古月餅，再拿去和莫古利王交換吧。',
     'Pre-register Reward': '事前登錄獎勵',
     'Thank you for pre-registering! Here is Magitek Armor Terra.': '感謝您的事前登錄！致贈魔導兵器蒂娜。',
-    'Daily Mogcake': '每日莫古蛋糕',
-    'Festival of the Autumn Moon: a free mogcake for logging in today.': '中秋節慶：今日登入免費贈送莫古蛋糕。',
-    'Daily Mogcake Ingredients': '每日莫古蛋糕材料',
+    'Daily Mogcake': '每日莫古月餅',
+    'Festival of the Autumn Moon: a free mogcake for logging in today.': '中秋節慶：今日登入免費贈送莫古月餅。',
+    'Daily Mogcake Ingredients': '每日莫古月餅材料',
     "Festival of the Autumn Moon: today's ingredients, enough for one Premium recipe.":
         '中秋節慶：今日的材料，足夠製作一份高級食譜。',
     'Master card returned': '大師卡已退還',
@@ -1215,7 +1215,8 @@ def ui_text(code: str = 'zh-Hant') -> dict:
     if code not in _UI_TEXT:
         try:
             _UI_TEXT[code] = {_norm(k): v for k, v in
-                              json.loads(UI_TEXT_FILE.read_text(encoding='utf-8')).get(code, {}).items()}
+                              json.loads(UI_TEXT_FILE.read_text(encoding='utf-8')).get(code, {}).items()
+                              if not k.startswith('_')}
         except (OSError, ValueError) as exc:
             print(f'language: no UI text ({exc})', flush=True)
             _UI_TEXT[code] = {}

@@ -580,6 +580,9 @@ class ServerTextTests(unittest.TestCase):
         self.assertEqual(text.line('Live from July 8, 2016 until the next featured summon.'),
                          '开放期间：2016年7月8日起，至下一个精选召唤开始为止。')
         self.assertEqual(text.line('Rename'), '重命名')   # mainland wording (Taiwan: 重新命名)
+        terms = language.ui_text('zh-Hans-terms')
+        self.assertNotIn('_note', terms)
+        self.assertEqual(language.converter('zh-Hans')('賽菲羅斯與塞西爾'), '萨菲罗斯与赛西尔')
 
     def test_build_hook_follows_the_reply_chain(self):
         import importlib.util

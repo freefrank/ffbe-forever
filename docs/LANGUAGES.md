@@ -14,8 +14,9 @@ The Global client never had Simplified Chinese. **简体中文** uses the same a
 and converts it on the phone: text tables, story scenes, announcements, mail, banner names and the app
 pages. The conversion is OpenCC's Taiwan-to-mainland chain (phrases such as 記憶體 → 内存, then single
 characters; dictionaries in `source/server/content/opencc/`, Apache License 2.0), followed by the
-`zh-Hans-terms` table in `content/language_ui.json` for names and game words the mainland writes
-differently. Images keep their Traditional Chinese text. Switching between 繁體中文 and 简体中文 downloads
+`zh-Hans-terms` table in `content/language_ui.json` for names the mainland release (2019) wrote
+differently, such as 萨菲罗斯 and 赛西尔. The mainland release otherwise kept the Taiwan wording, so the list
+is short (checked against the [FFBE wiki on biligame](https://wiki.biligame.com/ffbe1)). Images keep their Traditional Chinese text. Switching between 繁體中文 and 简体中文 downloads
 nothing new.
 
 ## How it works
