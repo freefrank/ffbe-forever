@@ -77,6 +77,7 @@ TEXT_FILE = re.compile(r'^Ver(\d+)_([A-Za-z0-9]{8})\.dat$')
 VERSIONED = re.compile(r'^Ver(\d+)_(.+)$')
 KANA = re.compile('[ぁ-ゖァ-ヺ]')
 USER_AGENT = 'FFBE-Forever-language/1'
+DOWNLOAD_THREADS = 6   # archive.org serves each RAR member slowly; several at once fill the line
 
 
 # ---------------------------------------------------------------- text tables ----------------------------------
@@ -742,6 +743,42 @@ class LanguageManager:
             raise Cancelled()
         self.progress.update(values)
 
+    def _fetch_many(self, jobs, phase, done_one=None) -> set:
+        """Download [(key, archive path, target, size)] DOWNLOAD_THREADS at a time; returns the keys that failed.
+        `done_one(key)` runs here (not in a worker) after each success. Cancelling stops the remaining downloads."""
+        failed = set()
+        if not jobs:
+            return failed
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        def fetch(job):
+            if self.cancel:
+                raise Cancelled()
+            self._fetch(self.index(), job[1], job[2], job[3])
+            return job
+
+        pool = ThreadPoolExecutor(DOWNLOAD_THREADS, thread_name_prefix='FFBE-Language-dl')
+        try:
+            futures = {pool.submit(fetch, job): job for job in jobs}
+            for number, future in enumerate(as_completed(futures), 1):
+                job = futures[future]
+                self._step(phase=phase, done=number, total=len(jobs), item=job[1].rpartition('/')[2])
+                try:
+                    future.result()
+                except Cancelled:
+                    raise
+                except OSError as exc:
+                    print(f'language: {exc}', flush=True)
+                    failed.add(job[0])
+                    continue
+                if done_one:
+                    done_one(job[0])
+        except Cancelled:
+            pool.shutdown(wait=True, cancel_futures=True)
+            raise
+        pool.shutdown(wait=True)
+        return failed
+
     # -- prepare -----------------------------------------------------------
     def prepare(self, code: str):
         spec = LANGUAGES[code]
@@ -761,6 +798,21 @@ class LanguageManager:
         if backup_text.is_dir():
             tables = sorted(set(tables) | {p.name for p in backup_text.glob('Ver*_*.dat') if TEXT_FILE.match(p.name)})
         keys = self.keys() if tables else {}
+        downloads = {}
+        for name in tables:
+            rel = 'localized_texts/en/' + name
+            token = TEXT_FILE.match(name)[2]
+            source = index['text'][archive].get(token)
+            if source is None or token not in keys or not self.base_path(rel).is_file():
+                continue
+            entry = files.get(rel)
+            if rel in self.state['applied'] or (entry and entry['base'][:2] == _stat(self.base_path(rel))
+                                                and (out / rel).is_file()):
+                continue
+            cache = self.work / 'cache' / archive / source[0]
+            if not cache.is_file() or cache.stat().st_size != source[1]:
+                downloads[token] = (token, f'localized_texts/{archive}/{source[0]}', cache, source[1])
+        failed = self._fetch_many(list(downloads.values()), 'download')
         translations = {}
         for number, name in enumerate(tables, 1):
             self._step(phase='text', done=number, total=len(tables), item=name)
@@ -780,6 +832,9 @@ class LanguageManager:
                 stats['text_tables'] += 1
                 continue
             cache = self.work / 'cache' / archive / source[0]
+            if token in failed:
+                stats['download_errors'] += 1
+                continue
             if not cache.is_file() or cache.stat().st_size != source[1]:
                 try:
                     self._fetch(index, f'localized_texts/{archive}/{source[0]}', cache, source[1])
@@ -817,6 +872,7 @@ class LanguageManager:
                 images += [p.relative_to(root).as_posix() for p in root.rglob('*')
                            if p.is_file() and not p.name.endswith(('.installing', '.tmp', '.part'))]
         images = sorted(set(images))
+        image_jobs, image_base = [], {}
         for number, inner in enumerate(images, 1):
             self._step(phase='images', done=number, total=len(images), item=inner)
             rel = 'en/sd/' + inner
@@ -842,16 +898,17 @@ class LanguageManager:
             if rel in self.state['applied'] or (entry and entry['base'][:2] == current and target.is_file()):
                 stats['images'] += 1
                 continue
-            try:
-                self._fetch(index, f'{archive}/sd/{source[0]}', target, source[1])
-            except OSError as exc:
-                print(f'language: {exc}', flush=True)
-                stats['download_errors'] += 1
-                continue
-            files[rel] = {'kind': 'image', 'base': current + [_sha256(base)], 'out': _sha256(target)}
+            image_jobs.append((rel, f'{archive}/sd/{source[0]}', target, source[1]))
+            image_base[rel] = (base, current)
+
+        def image_done(rel):
+            base, current = image_base[rel]
+            files[rel] = {'kind': 'image', 'base': current + [_sha256(base)], 'out': _sha256(out / rel)}
             stats['images'] += 1
-            if number % 50 == 0:
+            if stats['images'] % 50 == 0:
                 self.save()
+
+        stats['download_errors'] += len(self._fetch_many(image_jobs, 'images', image_done))
 
         for rel in [r for r in files if r not in seen]:
             if rel not in self.state['applied']:
@@ -1720,7 +1777,7 @@ PAGE = """<!DOCTYPE html>
   <p class="muted"><a href="/">&larr; Dashboard</a></p>
 </div>
 <script>
-const PHASES = {starting: 'Starting', text: 'Text tables', images: 'Images', apply: 'Applying',
+const PHASES = {starting: 'Starting', download: 'Downloading text', text: 'Text tables', images: 'Images', apply: 'Applying',
                 story: 'Story scenes', revert: 'Restoring English', 'revert-story': 'Restoring English story'};
 let timer = null;
 const $ = id => document.getElementById(id);
@@ -1821,7 +1878,7 @@ SETTINGS_SNIPPET = r"""
     '<div class="desc">Restart the game after a change: it reads its text when it starts.<br>切換後請重新啟動遊戲，遊戲啟動時才會載入文字。</div></div>';
   box.appendChild(view);
 
-  const PHASES = {starting: 'Starting / 準備中', text: 'Text tables / 文字表', images: 'Images / 圖片',
+  const PHASES = {starting: 'Starting / 準備中', download: 'Downloading text / 下載文字表', text: 'Text tables / 文字表', images: 'Images / 圖片',
                   apply: 'Applying / 套用中', story: 'Story scenes / 劇情', revert: 'Restoring English / 還原英文',
                   'revert-story': 'Restoring English story / 還原英文劇情'};
   const el = id => document.getElementById(id);

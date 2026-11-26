@@ -244,6 +244,25 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(self.tree(), self.snapshot)
         self.assertFalse(any((self.work / 'lang' / 'backup').rglob('*.*')))
 
+    def test_downloads_run_together_and_failures_are_counted(self):
+        manager = self.manager()
+        calls = []
+
+        def fetch(index, relative, target, size=None):
+            calls.append(relative)
+            if relative.startswith('zh/sd/'):
+                raise OSError('offline')
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(self.archive[relative])
+        manager._fetch = fetch
+        stats = manager.prepare('zh-Hant')
+        self.assertEqual(stats['download_errors'], 1)
+        self.assertEqual(stats['text_tables'], 1)
+        self.assertEqual(len(calls), 2)
+        manager.cancel = True
+        with self.assertRaises(language.Cancelled):
+            manager._fetch_many([('x', 'zh/sd/x', self.work / 'x', 1)], 'images')
+
     def test_simplified_chinese_converts_the_traditional_archive(self):
         rel = 'localized_texts/zh/Ver9_' + TOKEN + '.dat'
         self.archive[rel] = table(['K_1^Fire^雷電魔法', 'K_2^Mine^記憶體'])
