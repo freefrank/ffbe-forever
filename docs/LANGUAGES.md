@@ -6,7 +6,17 @@ In the app, open the System settings (Forever System Settings) and choose **Lang
 browser dashboard (`http://localhost:8080`) has the same option as a **Game Language** card, which opens
 `/language`. Either one switches the game between English and the other languages of the original
 Global client: 繁體中文, 한국어, Français, Deutsch,
-Español, ภาษาไทย and Bahasa Indonesia.
+Español, ภาษาไทย and Bahasa Indonesia, plus 简体中文.
+
+## Simplified Chinese
+
+The Global client never had Simplified Chinese. **简体中文** uses the same archive download as 繁體中文
+and converts it on the phone: text tables, story scenes, announcements, mail, banner names and the app
+pages. The conversion is OpenCC's Taiwan-to-mainland chain (phrases such as 記憶體 → 内存, then single
+characters; dictionaries in `source/server/content/opencc/`, Apache License 2.0), followed by the
+`zh-Hans-terms` table in `content/language_ui.json` for names and game words the mainland writes
+differently. Images keep their Traditional Chinese text. Switching between 繁體中文 and 简体中文 downloads
+nothing new.
 
 ## How it works
 

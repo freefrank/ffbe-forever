@@ -34,7 +34,9 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 SERVER = ROOT / 'source/server'
 NEW_FILES = ('exvius_language.py', 'client_manifest.py', 'content/language_archive_index.json',
-             'content/language_ui.json')
+             'content/language_ui.json') + tuple(
+    'content/opencc/' + name for name in ('TWPhrasesRev.txt', 'TWVariantsRevPhrases.txt', 'TWVariantsRev.txt',
+                                          'TSPhrases.txt', 'TSCharacters.txt', 'LICENSE.txt', 'README.txt'))
 
 GET_ANCHOR = "        clean_path = self.path.split('?')[0].rstrip('/') or '/'\n"
 GET_HOOK = ("        if clean_path in ('/language', '/api/language'):   # FFBE-Forever language option\n"
@@ -53,7 +55,7 @@ LINK = ('  </header>\n\n'
         '  <a href="/language" style="display:block; text-decoration:none; color:inherit; background:#181d27; '
         'border:1px solid #2b3548; border-radius:12px; padding:14px 16px; margin-bottom:16px;">\n'
         '    <b style="color:#60a5fa">Game Language / 遊戲語言 &rarr;</b>\n'
-        '    <div style="font-size:12px; color:#94a3b8">English, 繁體中文, 한국어, Français, Deutsch, Español, '
+        '    <div style="font-size:12px; color:#94a3b8">English, 繁體中文, 简体中文, 한국어, Français, Deutsch, Español, '
         'ภาษาไทย, Bahasa Indonesia</div>\n'
         '  </a>\n')
 # Every settings page leaves through this line; the language category is added on the way out.

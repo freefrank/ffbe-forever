@@ -63,6 +63,7 @@ INDEX_FILE = HERE / 'content' / 'language_archive_index.json'
 LANGUAGES = {
     'en': {'label': 'English'},
     'zh-Hant': {'label': '繁體中文', 'archive': 'zh', 'column': 1},
+    'zh-Hans': {'label': '简体中文', 'archive': 'zh', 'column': 1, 'simplified': True},
     'ko': {'label': '한국어', 'archive': 'ko', 'column': 2},
     'fr': {'label': 'Français', 'archive': 'fr', 'column': 3},
     'de': {'label': 'Deutsch', 'archive': 'de', 'column': 4},
@@ -70,6 +71,8 @@ LANGUAGES = {
     'th': {'label': 'ภาษาไทย', 'archive': 'th', 'column': 6},
     'id': {'label': 'Bahasa Indonesia', 'archive': 'id', 'column': 7},
 }
+# `simplified`: the Traditional Chinese text, converted (OpenCC's Taiwan -> mainland chain, then mainland game terms).
+OPENCC_DIR = HERE / 'content' / 'opencc'
 TEXT_FILE = re.compile(r'^Ver(\d+)_([A-Za-z0-9]{8})\.dat$')
 VERSIONED = re.compile(r'^Ver(\d+)_(.+)$')
 KANA = re.compile('[ぁ-ゖァ-ヺ]')
@@ -400,7 +403,63 @@ def sg_members(info) -> list:
     return [row for row in table.rows if str(table.get(row, 'FileName') or '').endswith('_sg.txt')]
 
 
-def localize_sg(data: bytes, column: int) -> bytes | None:
+class Simplifier:
+    """Traditional Chinese (Taiwan) -> Simplified Chinese with mainland phrases: OpenCC's tw2sp chain (phrases first,
+    then single characters, each step once), then `terms`, the names and game words the mainland writes differently."""
+
+    def __init__(self, folder=OPENCC_DIR, terms=None):
+        self.steps = [self._step([folder / n for n in ('TWPhrasesRev.txt', 'TWVariantsRevPhrases.txt', 'TWVariantsRev.txt')]),
+                      self._step([folder / n for n in ('TSPhrases.txt', 'TSCharacters.txt')])]
+        if terms:
+            self.steps.append(self._compile(dict(terms)))
+
+    @staticmethod
+    def _read(path):
+        table = {}
+        for line in path.read_text(encoding='utf-8').splitlines():
+            key, _, value = line.partition('\t')
+            if key and value and key not in table:
+                table[key] = value.split(' ')[0]
+        return table
+
+    def _step(self, paths):
+        table = {}
+        for path in paths:
+            for key, value in self._read(path).items():
+                table.setdefault(key, value)
+        return self._compile(table)
+
+    @staticmethod
+    def _compile(table):
+        phrases = sorted((k for k in table if len(k) > 1), key=len, reverse=True)
+        pattern = re.compile('(' + '|'.join(re.escape(k) for k in phrases) + ')') if phrases else None
+        return pattern, table, str.maketrans({k: v for k, v in table.items() if len(k) == 1})
+
+    def __call__(self, text):
+        if not isinstance(text, str) or not text:
+            return text
+        for pattern, table, chars in self.steps:
+            if pattern is None:
+                text = text.translate(chars)
+                continue
+            parts = pattern.split(text)   # phrases at odd positions, converted whole; the rest char by char
+            text = ''.join(table[part] if number % 2 else part.translate(chars) for number, part in enumerate(parts))
+        return text
+
+
+_CONVERTERS = {}
+
+
+def converter(code: str):
+    """The text conversion a language needs on top of its archive language, or None."""
+    if not LANGUAGES.get(code, {}).get('simplified'):
+        return None
+    if code not in _CONVERTERS:
+        _CONVERTERS[code] = Simplifier(terms=ui_text(code + '-terms'))
+    return _CONVERTERS[code]
+
+
+def localize_sg(data: bytes, column: int, convert=None) -> bytes | None:
     """Copy the chosen language cell into the first (English) cell of every row that has one."""
     text = data.decode('utf-8')
     out, changed = [], False
@@ -410,13 +469,13 @@ def localize_sg(data: bytes, column: int) -> bytes | None:
         if len(parts) > column + 1:
             value = parts[column + 1]
             if value.strip() and value != parts[1] and not KANA.search(value):
-                parts[1] = value
+                parts[1] = convert(value) if convert else value
                 body, changed = '^'.join(parts), True
         out.append(body + row[len(row.rstrip('\r\n')):])
     return ''.join(out).encode('utf-8') if changed else None
 
 
-def patch_cpk(path: Path, column: int, journal_path: Path, code: str) -> bool:
+def patch_cpk(path: Path, column: int, journal_path: Path, code: str, convert=None) -> bool:
     """Append localized `_sg.txt` members and repoint the TOC. Journals before touching the file."""
     with open(path, 'r+b') as stream:
         info = read_cpk(stream)
@@ -433,7 +492,7 @@ def patch_cpk(path: Path, column: int, journal_path: Path, code: str) -> bool:
             offset, length = table.get(row, 'FileOffset'), table.get(row, 'FileSize')
             stream.seek(info['base'] + offset)
             data = crilayla_decompress(stream.read(length))
-            new = localize_sg(data, column)
+            new = localize_sg(data, column, convert)
             if new is None:
                 continue
             start = size + len(blob)
@@ -731,6 +790,9 @@ class LanguageManager:
             try:
                 if token not in translations:
                     translations = {token: table_translations(cache.read_bytes(), keys[token])}
+                    convert = converter(code)
+                    if convert:
+                        translations[token] = {k: (v[0], convert(v[1])) for k, v in translations[token].items()}
                 merged, table_stats = merge_table(base.read_bytes(), translations[token], keys[token])
             except (ValueError, UnicodeError, RuntimeError, OSError) as exc:
                 print(f'language: text table {name} kept English ({exc})', flush=True)
@@ -903,7 +965,7 @@ class LanguageManager:
             if scan.get(rel) == current:
                 continue
             try:
-                done = patch_cpk(path, column, journal_path, code)
+                done = patch_cpk(path, column, journal_path, code, converter(code))
             except (OSError, ValueError, struct.error, IndexError, UnicodeError) as exc:
                 print(f'language: story pack {rel} skipped ({exc})', flush=True)
                 journal_path.unlink(missing_ok=True)
@@ -1350,23 +1412,47 @@ def _phrases(manager: LanguageManager, archive: str) -> dict:
     return phrases
 
 
+class SimplifiedText(ServerText):
+    """ServerText whose finished lines are converted to Simplified Chinese (once, at the outermost call)."""
+
+    def __init__(self, phrases: dict, convert):
+        super().__init__(phrases)
+        self.convert = convert
+        self._depth = threading.local()
+
+    def line(self, text: str, partial: bool = False) -> str:
+        depth = getattr(self._depth, 'n', 0)
+        self._depth.n = depth + 1
+        try:
+            out = super().line(text, partial)
+        finally:
+            self._depth.n = depth
+        return self.convert(out) if depth == 0 and out != text and out else out
+
+
+TRANSLATED_SERVER_TEXT = ('zh-Hant', 'zh-Hans')
+
+
 def server_text() -> ServerText | None:
     """The translator for the active language, or None when the server's English should stay."""
     manager = MANAGER
-    if manager is None or manager.state.get('active') != 'zh-Hant':
+    code = manager.state.get('active') if manager is not None else None
+    if code not in TRANSLATED_SERVER_TEXT:
         return None
-    archive = LANGUAGES['zh-Hant']['archive']
+    archive = LANGUAGES[code]['archive']
     with _SERVER_TEXT_LOCK:
-        if archive not in _SERVER_TEXT:
+        if code not in _SERVER_TEXT:
             try:
                 phrases = _phrases(manager, archive)
             except Exception as exc:   # names stay English; the templates still apply
                 print(f'language: server text names unavailable ({exc!r})', flush=True)
                 phrases = {}
+            convert = converter(code)
+            text = SimplifiedText(phrases, convert) if convert else ServerText(phrases)
             if not phrases:
-                return ServerText({})   # not kept: the tables may be downloaded later
-            _SERVER_TEXT[archive] = ServerText(phrases)
-        return _SERVER_TEXT[archive]
+                return text   # not kept: the tables may be downloaded later
+            _SERVER_TEXT[code] = text
+        return _SERVER_TEXT[code]
 
 
 def _caption(text: ServerText, raw):

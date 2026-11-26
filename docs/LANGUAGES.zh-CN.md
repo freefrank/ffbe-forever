@@ -2,7 +2,11 @@
 
 [English](LANGUAGES.md)
 
-在 App 里打开系统设置（Forever System Settings），选 **Language / 語言**。浏览器控制面板（`http://localhost:8080`）上也有同样的 **Game Language / 遊戲語言** 卡片，点开是 `/language` 页面。两处都可以在英文和原版国际服的其他语言之间切换：繁體中文、한국어、Français、Deutsch、Español、ภาษาไทย、Bahasa Indonesia。
+在 App 里打开系统设置（Forever System Settings），选 **Language / 語言**。浏览器控制面板（`http://localhost:8080`）上也有同样的 **Game Language / 遊戲語言** 卡片，点开是 `/language` 页面。两处都可以在英文和原版国际服的其他语言之间切换：繁體中文、한국어、Français、Deutsch、Español、ภาษาไทย、Bahasa Indonesia，另外还有简体中文。
+
+## 简体中文
+
+国际服本身没有简体中文。**简体中文**与繁體中文使用同一份存档下载，在手机上转换：文本表、剧情、公告、邮件、卡池名称和 App 页面都会转换。转换使用 OpenCC 的台湾繁体到大陆简体规则（先转词组，如 記憶體 → 内存，再转单字；词典在 `source/server/content/opencc/`，Apache License 2.0），然后用 `content/language_ui.json` 里的 `zh-Hans-terms` 表替换大陆写法不同的人名和游戏用语。图片里的文字仍是繁体。在繁體中文和简体中文之间切换不会重新下载。
 
 ## 原理
 

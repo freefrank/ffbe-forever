@@ -244,6 +244,24 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(self.tree(), self.snapshot)
         self.assertFalse(any((self.work / 'lang' / 'backup').rglob('*.*')))
 
+    def test_simplified_chinese_converts_the_traditional_archive(self):
+        rel = 'localized_texts/zh/Ver9_' + TOKEN + '.dat'
+        self.archive[rel] = table(['K_1^Fire^雷電魔法', 'K_2^Mine^記憶體'])
+        self.index['text']['zh'][TOKEN][1] = len(self.archive[rel])
+        self.write('common_lang/sd/event/Ver1_300.cpk', cpk([('300_event_text_sg.txt',
+                                                              '300^Thunder^雷電^x^x^x^x^x^x\n'.encode('utf-8'))]))
+        manager = self.manager()
+        manager.run('zh-Hant')
+        manager.run('zh-Hans')   # same archive download, converted
+        self.assertEqual(manager.state['active'], 'zh-Hans')
+        self.assertEqual(texts((self.native / ('localized_texts/en/Ver3_' + TOKEN + '.dat')).read_bytes()),
+                         ['K_1^雷电魔法^雷电魔法', 'K_2^内存^内存'])
+        story = members_of(self.native / 'common_lang/sd/event/Ver1_300.cpk')['300_event_text_sg.txt']
+        self.assertTrue(story.decode('utf-8').startswith('300^雷电^'))
+        self.manager().run('en')
+        self.assertEqual({k: v for k, v in self.tree().items() if 'Ver1_300' not in k},
+                         {k: v for k, v in self.snapshot.items()})
+
     def test_data_update_over_an_applied_file(self):
         manager = self.manager()
         manager.run('zh-Hant')
@@ -548,6 +566,20 @@ class ServerTextTests(unittest.TestCase):
         self.assertEqual(result['names'], {'1': '凱夫卡 精選召喚'})
         self.assertTrue(result['explanations']['1'].startswith('召喚 11 個報酬'))
         self.assertEqual(result['custom_target_name'], '在「出現機率」中選擇（未設定）')
+
+    def test_simplifier_phrases_characters_and_terms(self):
+        convert = language.Simplifier(terms={'赛菲罗斯': '萨菲罗斯'})
+        self.assertEqual(convert('這個軟體的記憶體不夠'), '这个软件的内存不够')
+        self.assertEqual(convert('賽菲羅斯登場！'), '萨菲罗斯登场！')
+        self.assertEqual(convert('ABC 123'), 'ABC 123')
+
+    def test_simplified_server_text(self):
+        self.manager.state['active'] = 'zh-Hans'
+        text = language.server_text()
+        self.assertEqual(text.line('Kefka, Golbez, Chizuru Featured Summon'), '凯夫卡、高贝扎、千鹤 精选召唤')
+        self.assertEqual(text.line('Live from July 8, 2016 until the next featured summon.'),
+                         '开放期间：2016年7月8日起，至下一个精选召唤开始为止。')
+        self.assertEqual(text.line('Rename'), '重命名')   # mainland wording (Taiwan: 重新命名)
 
     def test_build_hook_follows_the_reply_chain(self):
         import importlib.util
