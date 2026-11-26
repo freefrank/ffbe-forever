@@ -460,23 +460,78 @@ def converter(code: str):
     return _CONVERTERS[code]
 
 
-def localize_sg(data: bytes, column: int, convert=None) -> bytes | None:
-    """Copy the chosen language cell into the first (English) cell of every row that has one."""
+TAG = re.compile(r'<[^>]*>')
+
+
+def _plain(text: str) -> str:
+    """Dialogue without its game commands and line breaks: what two copies of a line must share."""
+    return _norm(TAG.sub(' ', text))
+
+
+def _usable(value: str, english: str) -> bool:
+    return bool(value.strip()) and value != english and not KANA.search(value)
+
+
+def sg_rows(data: bytes) -> dict:
+    """{row id: [cells after the id]} of a `_sg.txt` member."""
+    rows = {}
+    for line in data.decode('utf-8', 'replace').splitlines():
+        parts = line.split('^')
+        if len(parts) >= 2 and parts[0]:
+            rows[parts[0]] = parts[1:]
+    return rows
+
+
+def missing_rows(data: bytes, column: int) -> int:
+    """How many dialogue rows (English with words in it) have no usable cell for `column`."""
+    count = 0
+    for cells in sg_rows(data).values():
+        english = cells[0]
+        value = cells[column] if len(cells) > column else ''
+        if re.search('[A-Za-z]{2}', TAG.sub('', english)) and not _usable(value, english):
+            count += 1
+    return count
+
+
+def localize_sg(data: bytes, column: int, convert=None, fallback=None) -> bytes | None:
+    """Copy the chosen language cell into the first (English) cell of every row that has one.
+
+    `fallback` is {row id: cells} from the retail copy of the same member (the archive's pack): a row the device
+    has only in English takes the retail translation when both copies have the same English, commands and line
+    breaks aside."""
     text = data.decode('utf-8')
     out, changed = [], False
     for row in text.splitlines(keepends=True):
         body = row.rstrip('\r\n')
         parts = body.split('^')
-        if len(parts) > column + 1:
-            value = parts[column + 1]
-            if value.strip() and value != parts[1] and not KANA.search(value):
+        if len(parts) >= 2:
+            value = parts[column + 1] if len(parts) > column + 1 else ''
+            if not _usable(value, parts[1]) and fallback:
+                retail = fallback.get(parts[0])
+                if retail and len(retail) > column and _plain(retail[0]) == _plain(parts[1]) \
+                        and _usable(retail[column], retail[0]):
+                    value = retail[column]
+            if _usable(value, parts[1]):
                 parts[1] = convert(value) if convert else value
                 body, changed = '^'.join(parts), True
         out.append(body + row[len(row.rstrip('\r\n')):])
     return ''.join(out).encode('utf-8') if changed else None
 
 
-def patch_cpk(path: Path, column: int, journal_path: Path, code: str, convert=None) -> bool:
+def read_sg_members(stream, info=None) -> dict:
+    """{member name: decompressed bytes} of a CPK's `_sg.txt` members."""
+    info = info or read_cpk(stream)
+    out = {}
+    if info is None:
+        return out
+    for row in sg_members(info):
+        stream.seek(info['base'] + info['table'].get(row, 'FileOffset'))
+        out[str(info['table'].get(row, 'FileName'))] = crilayla_decompress(
+            stream.read(info['table'].get(row, 'FileSize')))
+    return out
+
+
+def patch_cpk(path: Path, column: int, journal_path: Path, code: str, convert=None, fallback=None) -> bool:
     """Append localized `_sg.txt` members and repoint the TOC. Journals before touching the file."""
     with open(path, 'r+b') as stream:
         info = read_cpk(stream)
@@ -493,7 +548,7 @@ def patch_cpk(path: Path, column: int, journal_path: Path, code: str, convert=No
             offset, length = table.get(row, 'FileOffset'), table.get(row, 'FileSize')
             stream.seek(info['base'] + offset)
             data = crilayla_decompress(stream.read(length))
-            new = localize_sg(data, column, convert)
+            new = localize_sg(data, column, convert, (fallback or {}).get(str(table.get(row, 'FileName'))))
             if new is None:
                 continue
             start = size + len(blob)
@@ -743,7 +798,7 @@ class LanguageManager:
             raise Cancelled()
         self.progress.update(values)
 
-    def _fetch_many(self, jobs, phase, done_one=None) -> set:
+    def _fetch_many(self, jobs, phase, done_one=None, fetcher=None) -> set:
         """Download [(key, archive path, target, size)] DOWNLOAD_THREADS at a time; returns the keys that failed.
         `done_one(key)` runs here (not in a worker) after each success. Cancelling stops the remaining downloads."""
         failed = set()
@@ -754,7 +809,7 @@ class LanguageManager:
         def fetch(job):
             if self.cancel:
                 raise Cancelled()
-            self._fetch(self.index(), job[1], job[2], job[3])
+            (fetcher or self._fetch)(self.index(), job[1], job[2], job[3])
             return job
 
         pool = ThreadPoolExecutor(DOWNLOAD_THREADS, thread_name_prefix='FFBE-Language-dl')
@@ -997,39 +1052,90 @@ class LanguageManager:
         self.save()
         self.patch_story(code, spec['column'])
 
+    # Story packs the device only has in English (restored from the Memorial download) exist in the archive as
+    # retail packs whose `_sg.txt` rows carry every language. Only event scenes are fetched: a map pack also holds
+    # the whole map art (several MB for a few lines of town talk).
+    STORY_DIRS = re.compile(r'^event\d?/')
+
+    @staticmethod
+    def story_key(rel: str) -> str:
+        """`event/11/111010101.cpk` for `common_lang/sd/event/11/Ver53_111010101.cpk`."""
+        directory, _, name = rel.split('/', 2)[2].rpartition('/')
+        match = VERSIONED.match(name)
+        return directory + '/' + (match[2] if match else name)
+
+    def story_source(self, key: str) -> Path:
+        return self.work / 'cache' / 'story' / (key + '.json')
+
+    def _fetch_story(self, index, relative, target, size):
+        """Download a retail story pack, keep only its `_sg.txt` rows (as JSON) and drop the pack."""
+        pack = target.with_suffix('.cpk')
+        self._fetch(index, relative, pack, size)
+        try:
+            with open(pack, 'rb') as stream:
+                rows = {name: sg_rows(data) for name, data in read_sg_members(stream).items()}
+            _write_json(target, rows)
+        except (ValueError, struct.error, IndexError, UnicodeError) as exc:
+            _write_json(target, {})
+            print(f'language: retail story {relative} unreadable ({exc})', flush=True)
+        finally:
+            pack.unlink(missing_ok=True)
+
     def patch_story(self, code: str, column: int):
         root = self.native / 'common_lang' / 'sd'
         if not root.is_dir():
             return
-        scan_file = self.work / f'cpk_unchanged_{code}.json'   # packs with nothing to translate
-        scan = _read_json(scan_file)
+        convert = converter(code)
+        stories = self.index().get('story', {})
+        scan_file = self.work / f'cpk_unchanged_v2_{code}.json'   # packs with nothing to translate
+        scan = _read_json(scan_file) or {}
         packs = sorted(p for p in root.rglob('*.cpk') if p.is_file())
-        patched = 0
+        todo, downloads = [], {}
         for number, path in enumerate(packs, 1):
             self._step(phase='story', done=number, total=len(packs), item=path.name)
             rel = path.relative_to(self.native).as_posix()
             journal_path = self.cpk_journal / (rel + '.json')
             journal = _read_json(journal_path) if journal_path.exists() else None
-            current = _stat(path)
+            if journal and journal.get('code') == code and cpk_state(path, journal) == 'patched':
+                todo.append((rel, path, journal_path, None, True))
+                continue
+            if not journal and scan.get(rel) == _stat(path):
+                continue
+            key = self.story_key(rel) if self.STORY_DIRS.match(rel.split('/', 2)[2]) else None
+            if key in stories and not self.story_source(key).is_file():
+                try:
+                    with open(path, 'rb') as stream:
+                        missing = sum(missing_rows(data, column) for data in read_sg_members(stream).values())
+                except (OSError, ValueError, struct.error, IndexError, UnicodeError):
+                    missing = 0
+                if missing:
+                    downloads[key] = (key, 'common_lang/sd/' + stories[key][0], self.story_source(key),
+                                      stories[key][1])
+            todo.append((rel, path, journal_path, key, False))
+        failed = self._fetch_many(list(downloads.values()), 'story-download', fetcher=self._fetch_story)
+        patched = 0
+        for number, (rel, path, journal_path, key, done) in enumerate(todo, 1):
+            self._step(phase='story', done=number, total=len(todo), item=path.name)
+            if done:
+                patched += 1
+                continue
+            journal = _read_json(journal_path) if journal_path.exists() else None
             if journal:
                 if cpk_state(path, journal) == 'patched':
-                    if journal['code'] == code:
-                        patched += 1
-                        continue
                     restore_cpk(path, journal)
-                    current = _stat(path)
                 journal_path.unlink(missing_ok=True)
-            if scan.get(rel) == current:
-                continue
+            current = _stat(path)
+            source = self.story_source(key) if key else None
+            fallback = _read_json(source) if source and source.is_file() else None
             try:
-                done = patch_cpk(path, column, journal_path, code, converter(code))
+                done = patch_cpk(path, column, journal_path, code, convert, fallback)
             except (OSError, ValueError, struct.error, IndexError, UnicodeError) as exc:
                 print(f'language: story pack {rel} skipped ({exc})', flush=True)
                 journal_path.unlink(missing_ok=True)
                 done = False
             if done:
                 patched += 1
-            else:
+            elif key not in failed:   # a pack whose retail copy failed to download is tried again next time
                 scan[rel] = current
             if number % 500 == 0:
                 _write_json(scan_file, scan)
@@ -1765,9 +1871,9 @@ PAGE = """<!DOCTYPE html>
   <h1>Game Language / 遊戲語言 <span id="active" class="muted"></span></h1>
   <select id="lang"></select>
   <p class="muted">Text, names, battle dialogue and story use the Global client's official translations,
-    downloaded once from the public FFBE content archive on archive.org (about 0.5 GB per language).
+    downloaded once from the public FFBE content archive on archive.org (about 0.9 GB for the first language, story included).
     <b>Restart the game right after a change.</b> Text added by this project stays English.<br>
-    遊戲文字、名稱、戰鬥對話與劇情使用國際服官方譯文，首次會從 archive.org 公開存檔下載（每種語言約 0.5 GB）。
+    遊戲文字、名稱、戰鬥對話與劇情使用國際服官方譯文，首次會從 archive.org 公開存檔下載（第一種語言連同劇情約 0.9 GB）。
     <b>切換後請立即重新啟動遊戲。</b>本專案自行新增的文字仍為英文。</p>
   <div id="progress" style="display:none"><div id="ptext" class="muted"></div><div class="bar"><div id="pbar"></div></div></div>
   <p id="result" class="muted"></p>
@@ -1778,7 +1884,7 @@ PAGE = """<!DOCTYPE html>
 </div>
 <script>
 const PHASES = {starting: 'Starting', download: 'Downloading text', text: 'Text tables', images: 'Images', apply: 'Applying',
-                story: 'Story scenes', revert: 'Restoring English', 'revert-story': 'Restoring English story'};
+                story: 'Story scenes', 'story-download': 'Downloading story', revert: 'Restoring English', 'revert-story': 'Restoring English story'};
 let timer = null;
 const $ = id => document.getElementById(id);
 const sel = () => $('lang');
@@ -1866,8 +1972,8 @@ SETTINGS_SNIPPET = r"""
     '<h1>Language</h1><div class="sub">遊戲語言</div>' +
     '<div class="sec"><h2>Game text / 遊戲文字</h2><div class="group" id="lg_list"><div class="empty">Loading...</div></div>' +
     '<div class="desc">Names, menus, battle dialogue and story use the Global version\'s official translations. ' +
-    'The first switch downloads about 0.5 GB from the public FFBE archive on archive.org. Text added by FFBE-Forever stays English.<br>' +
-    '名稱、選單、戰鬥對話與劇情使用國際服官方譯文。第一次切換會從 archive.org 公開存檔下載約 0.5 GB。FFBE-Forever 新增的文字仍為英文。</div></div>' +
+    'The first switch downloads about 0.9 GB from the public FFBE archive on archive.org. Text added by FFBE-Forever stays English.<br>' +
+    '名稱、選單、戰鬥對話與劇情使用國際服官方譯文。第一次切換會從 archive.org 公開存檔下載約 0.9 GB。FFBE-Forever 新增的文字仍為英文。</div></div>' +
     '<div class="sec" id="lg_prog" style="display:none"><h2>Progress / 進度</h2><div class="box">' +
     '<div class="t" id="lg_ptext"></div><div class="m" id="lg_pitem"></div><div class="lg-bar"><div id="lg_pbar"></div></div></div></div>' +
     '<div class="sec"><div class="group">' +
@@ -1879,7 +1985,7 @@ SETTINGS_SNIPPET = r"""
   box.appendChild(view);
 
   const PHASES = {starting: 'Starting / 準備中', download: 'Downloading text / 下載文字表', text: 'Text tables / 文字表', images: 'Images / 圖片',
-                  apply: 'Applying / 套用中', story: 'Story scenes / 劇情', revert: 'Restoring English / 還原英文',
+                  apply: 'Applying / 套用中', story: 'Story scenes / 劇情', 'story-download': 'Downloading story / 下載劇情', revert: 'Restoring English / 還原英文',
                   'revert-story': 'Restoring English story / 還原英文劇情'};
   const el = id => document.getElementById(id);
   let state = null, chosen = null, timer = null;
@@ -1962,7 +2068,7 @@ SETTINGS_SNIPPET = r"""
     if (!state || state.busy) return;
     if (chosen === state.active && !(state.stale || (state.progress || {}).download_errors)) { toast('Already in use / 已在使用中'); return; }
     if (chosen !== 'en' && !(state.prepared || {})[chosen] &&
-        !(await confirmIt('Download ' + label(chosen) + '?', 'About 0.5 GB from archive.org. Wi-Fi is best. / 從 archive.org 下載約 0.5 GB，建議使用 Wi-Fi。', 'Download'))) return;
+        !(await confirmIt('Download ' + label(chosen) + '?', 'About 0.9 GB from archive.org. Wi-Fi is best. / 從 archive.org 下載約 0.9 GB，建議使用 Wi-Fi。', 'Download'))) return;
     act({action: 'set', language: chosen});
   };
   el('lg_cancel').onclick = () => act({action: 'cancel'});

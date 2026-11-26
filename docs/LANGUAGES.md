@@ -28,9 +28,10 @@ rewrites those English files on the phone, and every change can be undone:
 | --- | --- | --- |
 | Menus, unit, item, ability and quest names, descriptions, battle dialogue (`localized_texts/en/*.dat`) | The retail table for that language, from the public [end-of-service CDN archive](https://archive.org/details/ffbe-eos-contentserver-archive) on archive.org | Merged into the phone's own table row by row. A row is translated only if the archive's English matches the phone's English, so text this project added or reworded stays English. |
 | Images with text (`en/sd/*.cpk`) | The archive's pack for that language | Swapped in only for untouched retail English packs. Packs this project repaired or added are kept. |
-| Story scenes (`common_lang/sd/*.cpk`) | Already on the phone: every `*_sg.txt` script holds all eight languages | The chosen column is copied into the English one, and the TOC entry is repointed to the rewritten member. The original TOC is saved. |
+| Story scenes (`common_lang/sd/*.cpk`) | Every `*_sg.txt` script has a cell for all eight languages. Most event scenes on the phone were restored from the Memorial download and hold English only; their retail packs in the archive hold the official translations | The chosen column is copied into the English one, and the TOC entry is repointed to the rewritten member. The original TOC is saved. For an English-only event scene, the retail pack is downloaded, only its script rows are kept (`cache/story/*.json`), and a line takes the retail translation when both copies have the same English (game commands and line breaks aside). |
 
-- **Download size.** About 0.5 GB per language (Traditional Chinese: 114 MB of text tables and 167 image packs).
+- **Download size.** About 0.9 GB for the first language: 114 MB of text tables and 167 image packs (Traditional Chinese), and about 370 MB of retail event scenes, which later languages reuse. Files download six at a time.
+- **Story coverage.** Sampled event scenes get the official translation for about 84% of their English-only lines. The rest are scenes that never came out in Global (this project translated them from Japanese), so the archive has no translation for them. Town map talk is not fetched: a map pack also carries the whole map art.
 - **Downloads.** Files come straight from archive.org, one at a time. Nothing else is contacted.
 - **Restart.** Restart the game after a change. The client loads its text at start-up.
 - **Back to English.** English restores the original files exactly. The originals are moved aside, never copied.
@@ -63,7 +64,7 @@ settings instead.
 ## What stays English
 
 - Text that is not in the retail tables, such as this project's own events, banners and messages (announcements and mail excepted, see above).
-- Story scenes restored from the Memorial download. Those packs only hold English.
+- Event scenes that never came out in Global, and town map talk (see Story coverage above).
 - The few start-up strings inside the APK (`assets/localized_texts/*/0ThfQQWd.csv`).
 - Server-side names in the dashboard and in logs. The server's logic matches English names, so its tables are not changed.
 

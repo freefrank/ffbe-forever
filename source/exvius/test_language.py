@@ -244,6 +244,36 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(self.tree(), self.snapshot)
         self.assertFalse(any((self.work / 'lang' / 'backup').rglob('*.*')))
 
+    def test_english_only_story_takes_the_retail_translation(self):
+        # The device's pack (restored from Memorial) holds English only; the retail pack in the archive has all
+        # eight languages. Line breaks differ, one line was reworded, and a map pack is never fetched.
+        device = ('500^<name=1>I was<br>chosen!<wait=40>^^^^^^^^\n'
+                  '501^Reworded line^^^^^^^^\n'
+                  '502^1-2-3^^^^^^^^\n').encode('utf-8')
+        retail = ('500^<name=1>I was chosen!<wait=40><br>^<name=1>我是<br>被選中的！^x^x^x^x^x^x\n'
+                  '501^Original line^原本的台詞^x^x^x^x^x^x\n').encode('utf-8')
+        self.write('common_lang/sd/event/77/Ver1_777.cpk', cpk([('777_event_text_sg.txt', device)]))
+        self.write('common_lang/sd/map/77/Ver1_778.cpk', cpk([('map_text_sg.txt', device)]))
+        self.archive['common_lang/sd/event/77/Ver9_777.cpk'] = cpk([('777_event_text_sg.txt', retail)])
+        self.index['story'] = {'event/77/777.cpk': ['event/77/Ver9_777.cpk', len(self.archive['common_lang/sd/event/77/Ver9_777.cpk'])],
+                               'map/77/778.cpk': ['map/77/Ver9_778.cpk', 1]}
+        manager = self.manager()
+        fetched = []
+        original = manager._fetch
+        manager._fetch = lambda index, rel, target, size=None: (fetched.append(rel), original(index, rel, target, size))
+        manager.run('zh-Hant')
+        rows = members_of(self.native / 'common_lang/sd/event/77/Ver1_777.cpk')['777_event_text_sg.txt'].decode('utf-8')
+        self.assertIn('500^<name=1>我是<br>被選中的！^', rows)
+        self.assertIn('501^Reworded line^', rows)          # different English: kept
+        self.assertNotIn('common_lang/sd/map/77/Ver9_778.cpk', fetched)
+        self.assertFalse(list((self.work / 'lang' / 'cache' / 'story').rglob('*.cpk')))   # only the rows are kept
+        manager.run('zh-Hans')                             # cached rows, converted, nothing downloaded again
+        rows = members_of(self.native / 'common_lang/sd/event/77/Ver1_777.cpk')['777_event_text_sg.txt'].decode('utf-8')
+        self.assertIn('500^<name=1>我是<br>被选中的！^', rows)
+        self.assertEqual(fetched.count('common_lang/sd/event/77/Ver9_777.cpk'), 1)
+        self.manager().run('en')
+        self.assertEqual(members_of(self.native / 'common_lang/sd/event/77/Ver1_777.cpk')['777_event_text_sg.txt'], device)
+
     def test_downloads_run_together_and_failures_are_counted(self):
         manager = self.manager()
         calls = []

@@ -9,7 +9,10 @@ ships (`source/server/content/language_archive_index.json`):
 * `text[lang][token]`  -> newest `localized_texts/<lang>/Ver<N>_<token>.dat` and its size;
 * `sd[lang][dir/base]` -> newest `<lang>/sd/<dir>/Ver<N>_<base>` (or an unversioned name) and its size;
 * `en_sd[dir/name]`    -> size of each original English `en/sd` file, so the device can tell an
-  untouched retail English image from one this project repaired or added (those are kept).
+  untouched retail English image from one this project repaired or added (those are kept);
+* `story[dir/base]`    -> newest retail `common_lang/sd/<event*|map*>/...` story pack and its size. Its
+  `_sg.txt` rows carry every language, so a scene the device only has in English (restored from the
+  Memorial download) can take the official translation from it.
 
 usage: build_language_index.py [--listing saved.html] [--output path]
 """
@@ -39,6 +42,7 @@ def build(listing):
     text = {lang: {} for lang in LANGUAGES}
     sd = {lang: {} for lang in LANGUAGES}
     en_sd = {}
+    story = {}
     newest = {}
     for relative, size in rows(listing):
         parts = relative.split('/')
@@ -49,6 +53,15 @@ def build(listing):
                 if int(match[1]) >= newest.get(key, -1):
                     newest[key] = int(match[1])
                     text[parts[1]][match[2]] = [parts[2], size]
+        elif (parts[0] == 'common_lang' and len(parts) >= 4 and parts[1] == 'sd'
+              and re.fullmatch(r'(event|map)\d?', parts[2]) and parts[-1].endswith('.cpk')):
+            directory, name = '/'.join(parts[2:-1]), parts[-1]
+            match = VERSIONED.match(name)
+            version, base = (int(match[1]), match[2]) if match else (-1, name)
+            key = ('story', directory, base)
+            if version >= newest.get(key, -2):
+                newest[key] = version
+                story[directory + '/' + base] = ['/'.join(parts[2:]), size]
         elif len(parts) >= 4 and parts[1] == 'sd' and (parts[0] == 'en' or parts[0] in sd):
             inner = '/'.join(parts[2:])
             if parts[0] == 'en':
@@ -63,7 +76,7 @@ def build(listing):
                 sd[parts[0]][directory + '/' + base] = [inner, size]
     return {'source': {'url': ITEM, 'prefix': PREFIX,
                        'item': 'https://archive.org/details/ffbe-eos-contentserver-archive'},
-            'text': text, 'sd': sd, 'en_sd': en_sd}
+            'text': text, 'sd': sd, 'en_sd': en_sd, 'story': story}
 
 
 def main():
