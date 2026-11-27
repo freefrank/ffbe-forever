@@ -100,6 +100,7 @@ official app: uninstall that first (back up your save). The game data then downl
 
 - `source/server/exvius_language.py` holds the merge, the CPK patch, apply and revert, the start-up repair, the `/api/language` handler, the settings-page category (`inject_settings`) and the announcement and mail translation (`reply_hook`).
 - `source/server/content/language_archive_index.json` lists the archive files used. Rebuild it with `python source/exvius/build_language_index.py`.
+- `source/exvius/story_mt/` holds the scripts and the glossary (`glossary.json`) that build `content/story_zh.json.gz`, with the steps in its README.
 - The text-table keys are read on the phone from the installed `libgame.so`, which is identical to the original (`client_manifest.py`).
 - `source/exvius/test_language.py` covers the merge, the CPK patch and the apply/revert round trip with synthetic data.
 - The approach follows the [ffbe-offline-localization](https://github.com/S0524/ffbe-offline-localization) guide (GPL-3.0): `key^text^text` rows, and story members appended with a repointed TOC. The code here is a separate implementation.

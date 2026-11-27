@@ -75,6 +75,7 @@ APK 用你自己的密钥签名，不是官方签名，Android 不允许直接�
 
 - `source/server/exvius_language.py`：合并、CPK 修改、应用和还原、启动修复、`/api/language` 接口，设置页里的语言分类（`inject_settings`），以及公告和邮件的翻译（`reply_hook`）。
 - `source/server/content/language_archive_index.json`：用到的存档文件清单，用 `python source/exvius/build_language_index.py` 重新生成。
+- `source/exvius/story_mt/`：生成 `content/story_zh.json.gz` 的脚本和词典（`glossary.json`），步骤见其中的 README。
 - 文本表密钥在手机上从已安装的 `libgame.so` 读取，它和原版完全相同（`client_manifest.py`）。
 - `source/exvius/test_language.py`：用合成数据测试合并、CPK 修改和应用/还原的往返。
 - 做法参考了 [ffbe-offline-localization](https://github.com/S0524/ffbe-offline-localization)（GPL-3.0）：文本表行写成 `key^译文^译文`，剧情文件追加后改写 TOC。这里的代码是独立实现。
