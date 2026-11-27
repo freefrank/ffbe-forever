@@ -63,8 +63,11 @@ player-written text stay English. Other languages show these texts in English.
 
 The Global client's Options can only switch between English and 中文 (`P_GS_ACTIVE_LANGUAGES`). Choosing
 中文 there makes the client read separate `zh` files, file versions and download lists, and this project's
-fixes exist only for English. The option is therefore left at English. Use **Language / 語言** in System
-settings instead.
+fixes exist only for English. Story scenes would also show their Chinese column, which holds Japanese in
+the scenes restored from the Memorial download. The option is therefore left at English. Use
+**Language / 語言** in System settings instead. While another language is active, the caption beside the
+Options language button (`MENUSETTING_LANG_EXPL`, normally "Current Language") says so, for example
+請到系統設定切換 (`TEXT_OVERRIDES` in `exvius_language.py`).
 
 ## What stays English
 

@@ -43,7 +43,7 @@
 
 ## 游戏自带的选项语言
 
-Global 客户端的选项菜单只能在 English 和 中文 之间切换（`P_GS_ACTIVE_LANGUAGES`）。在那里选中文后，客户端会改读单独的 `zh` 文件、版本表和下载列表，而本项目的修复只做在英文文件上。所以这个选项保持英文，请改用系统设置里的 **Language / 語言**。
+Global 客户端的选项菜单只能在 English 和 中文 之间切换（`P_GS_ACTIVE_LANGUAGES`）。在那里选中文后，客户端会改读单独的 `zh` 文件、版本表和下载列表，而本项目的修复只做在英文文件上。剧情也会改显示中文那一列，而从 Memorial 下载恢复的剧情里那一列是日文。所以这个选项保持英文，请改用系统设置里的 **Language / 語言**。切换到其他语言后，选项菜单语言按钮旁的说明（`MENUSETTING_LANG_EXPL`，原文是“Current Language”）会提示这一点，例如 请到系统设置切换（`exvius_language.py` 里的 `TEXT_OVERRIDES`）。
 
 ## 仍是英文的部分
 

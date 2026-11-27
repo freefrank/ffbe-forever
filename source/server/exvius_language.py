@@ -81,6 +81,15 @@ OPENCC_DIR = HERE / 'content' / 'opencc'
 STORY_TABLE_FILE = HERE / 'content' / 'story_zh.json.gz'
 STORY_TABLE_ARCHIVE = 'zh'   # the archive language the table is written in
 STORY_TABLE_VERSION = 1      # with the table's size, kept in each pack's journal: an older table means patch again
+# Rows of the game's text tables that get this project's text instead of the retail translation: {table token:
+# {row key: {language: text}}}. The game's own Options can only list English (P_GS_ACTIVE_LANGUAGES, see
+# docs/LANGUAGES.md), so the caption beside its language button ("Current Language") points to the app's setting.
+# Simplified Chinese converts the Traditional text.
+TEXT_OVERRIDES = {'0ThfQQWd': {'MENUSETTING_LANG_EXPL': {
+    'zh-Hant': '請到系統設定切換', 'ko': 'System Settings에서 변경', 'fr': 'Changer dans System Settings',
+    'de': 'In System Settings ändern', 'es': 'Cambiar en System Settings', 'th': 'เปลี่ยนใน System Settings',
+    'id': 'Ubah di System Settings'}}}
+TEXT_OVERRIDES_VERSION = 1   # kept in each prepared table that has overrides: a change merges the table again
 TEXT_FILE = re.compile(r'^Ver(\d+)_([A-Za-z0-9]{8})\.dat$')
 VERSIONED = re.compile(r'^Ver(\d+)_(.+)$')
 KANA = re.compile('[ぁ-ゖァ-ヺ]')
@@ -466,6 +475,17 @@ def converter(code: str):
     if code not in _CONVERTERS:
         _CONVERTERS[code] = Simplifier(terms=ui_text(code + '-terms'))
     return _CONVERTERS[code]
+
+
+def text_overrides(code: str, token: str) -> dict:
+    """{row key: text} from TEXT_OVERRIDES for `code` in the table `token`."""
+    convert = converter(code)
+    out = {}
+    for key, texts in TEXT_OVERRIDES.get(token, {}).items():
+        text = texts.get(code) or (texts.get('zh-Hant') if convert else None)   # zh-Hans: the converted zh-Hant
+        if text:
+            out[key] = convert(text) if convert else text
+    return out
 
 
 TAG = re.compile(r'<[^>]*>')
@@ -871,6 +891,15 @@ class LanguageManager:
         if backup_text.is_dir():
             tables = sorted(set(tables) | {p.name for p in backup_text.glob('Ver*_*.dat') if TEXT_FILE.match(p.name)})
         keys = self.keys() if tables else {}
+        for name in tables:
+            rel = 'localized_texts/en/' + name
+            entry = files.get(rel)
+            if TEXT_FILE.match(name)[2] in TEXT_OVERRIDES and entry \
+                    and entry.get('overrides') != TEXT_OVERRIDES_VERSION:
+                if rel in self.state['applied'] and self.state['applied'][rel]['code'] == code:
+                    self._release(rel)   # merged with older overrides: back to English, merged again below
+                files.pop(rel)
+                (out / rel).unlink(missing_ok=True)
         downloads = {}
         for name in tables:
             rel = 'localized_texts/en/' + name
@@ -921,6 +950,9 @@ class LanguageManager:
                     convert = converter(code)
                     if convert:
                         translations[token] = {k: (v[0], convert(v[1])) for k, v in translations[token].items()}
+                    for key, text in text_overrides(code, token).items():
+                        if key in translations[token]:
+                            translations[token][key] = (translations[token][key][0], text)
                 merged, table_stats = merge_table(base.read_bytes(), translations[token], keys[token])
             except (ValueError, UnicodeError, RuntimeError, OSError) as exc:
                 print(f'language: text table {name} kept English ({exc})', flush=True)
@@ -937,6 +969,8 @@ class LanguageManager:
             target.with_name(target.name + '.tmp').write_bytes(merged)
             os.replace(target.with_name(target.name + '.tmp'), target)
             files[rel] = {'kind': 'text', 'base': current + [_sha256(base)], 'out': _sha256(target)}
+            if token in TEXT_OVERRIDES:
+                files[rel]['overrides'] = TEXT_OVERRIDES_VERSION
             stats['text_tables'] += 1
 
         images = []

@@ -354,6 +354,26 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual({k: v for k, v in self.tree().items() if 'Ver1_300' not in k},
                          {k: v for k, v in self.snapshot.items()})
 
+    def test_text_overrides_replace_the_retail_row_and_reach_older_installs(self):
+        rel = 'localized_texts/en/Ver3_' + TOKEN + '.dat'
+        manager = self.manager()
+        manager.run('zh-Hant')   # an install from before the override: the retail row
+        self.assertEqual(texts((self.native / rel).read_bytes()), ['K_1^火焰^火焰', 'K_2^地雷^地雷'])
+        overrides = {TOKEN: {'K_2': {'zh-Hant': '請到系統設定切換', 'fr': 'Voir System Settings'}}}
+        with unittest.mock.patch.dict(language.TEXT_OVERRIDES, overrides, clear=True):
+            self.assertEqual(language.text_overrides('zh-Hans', TOKEN), {'K_2': '请到系统设置切换'})
+            self.assertEqual(language.text_overrides('ko', TOKEN), {})
+            self.manager().run('zh-Hant')   # the boot refresh after the update merges the table again
+            self.assertEqual(texts((self.native / rel).read_bytes()), ['K_1^火焰^火焰', 'K_2^請到系統設定切換^請到系統設定切換'])
+            before = self.tree()
+            self.manager().run('zh-Hant')   # and only once
+            self.assertEqual(self.tree(), before)
+            self.manager().run('zh-Hans')
+            self.assertEqual(texts((self.native / rel).read_bytes())[1], 'K_2^请到系统设置切换^请到系统设置切换')
+            self.manager().run('en')
+        self.assertEqual(self.tree(), self.snapshot)
+        self.assertFalse(any((self.work / 'lang' / 'backup').rglob('*.*')))
+
     def test_data_update_over_an_applied_file(self):
         manager = self.manager()
         manager.run('zh-Hant')
