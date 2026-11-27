@@ -34,7 +34,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 SERVER = ROOT / 'source/server'
 NEW_FILES = ('exvius_language.py', 'client_manifest.py', 'content/language_archive_index.json',
-             'content/language_ui.json') + tuple(
+             'content/language_ui.json', 'content/story_zh.json.gz') + tuple(
     'content/opencc/' + name for name in ('TWPhrasesRev.txt', 'TWVariantsRevPhrases.txt', 'TWVariantsRev.txt',
                                           'TSPhrases.txt', 'TSCharacters.txt', 'LICENSE.txt', 'README.txt'))
 

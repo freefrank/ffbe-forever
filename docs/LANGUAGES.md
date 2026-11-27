@@ -28,10 +28,15 @@ rewrites those English files on the phone, and every change can be undone:
 | --- | --- | --- |
 | Menus, unit, item, ability and quest names, descriptions, battle dialogue (`localized_texts/en/*.dat`) | The retail table for that language, from the public [end-of-service CDN archive](https://archive.org/details/ffbe-eos-contentserver-archive) on archive.org | Merged into the phone's own table row by row. A row is translated only if the archive's English matches the phone's English, so text this project added or reworded stays English. |
 | Images with text (`en/sd/*.cpk`) | The archive's pack for that language | Swapped in only for untouched retail English packs. Packs this project repaired or added are kept. |
-| Story scenes (`common_lang/sd/*.cpk`) | Every `*_sg.txt` script has a cell for all eight languages. Most event scenes on the phone were restored from the Memorial download and hold English only; their retail packs in the archive hold the official translations | The chosen column is copied into the English one, and the TOC entry is repointed to the rewritten member. The original TOC is saved. For an English-only event scene, the retail pack is downloaded, only its script rows are kept (`cache/story/*.json`), and a line takes the retail translation when both copies have the same English (game commands and line breaks aside). |
+| Story scenes (`common_lang/sd/*.cpk`) | Every `*_sg.txt` script has a cell for all eight languages. Most event scenes on the phone were restored from the Memorial download and hold English only; their retail packs in the archive hold the official translations | The chosen column is copied into the English one, and the TOC entry is repointed to the rewritten member. The original TOC is saved. For an English-only event scene, the retail pack is downloaded, only its script rows are kept (`cache/story/*.json`), and a line takes the retail translation when both copies have the same English (game commands and line breaks aside), or when the line was only reworded (same row, same speakers). Lines no retail pack translates come from `content/story_zh.json.gz` (Chinese only, see Story coverage). |
 
 - **Download size.** About 0.9 GB for the first language: 114 MB of text tables and 167 image packs (Traditional Chinese), and about 370 MB of retail event scenes, which later languages reuse. Files download six at a time.
-- **Story coverage.** Sampled event scenes get the official translation for about 84% of their English-only lines. The rest are scenes that never came out in Global (this project translated them from Japanese), so the archive has no translation for them. Town map talk is not fetched: a map pack also carries the whole map art.
+- **Story coverage.** Every story pack was compared with its retail copy. About 68,000 English-only event lines match the retail English and are filled on the phone. For Chinese, `content/story_zh.json.gz` (about 1 MB) covers the rest:
+  - about 14,600 lines of town map talk and 7,000 reworded event lines, with the official Chinese (so the map art is never downloaded);
+  - about 21,500 lines (16,500 distinct) that no retail pack translates: scenes that never came out in Global. These are machine translated (Claude Haiku) from the Japanese original where the pack keeps it, otherwise from the English, with names fixed by a glossary built from the game's own tables and retail scripts;
+  - about 3,000 speaker names, from the same glossary.
+
+  Each row applies only while the phone's English is the one it was translated from. Other languages get the retail fill only.
 - **Downloads.** Files come straight from archive.org, one at a time. Nothing else is contacted.
 - **Restart.** Restart the game after a change. The client loads its text at start-up.
 - **Back to English.** English restores the original files exactly. The originals are moved aside, never copied.
@@ -64,7 +69,7 @@ settings instead.
 ## What stays English
 
 - Text that is not in the retail tables, such as this project's own events, banners and messages (announcements and mail excepted, see above).
-- Event scenes that never came out in Global, and town map talk (see Story coverage above).
+- Story lines in languages other than Chinese where no retail pack translates them (see Story coverage above).
 - The few start-up strings inside the APK (`assets/localized_texts/*/0ThfQQWd.csv`).
 - Server-side names in the dashboard and in logs. The server's logic matches English names, so its tables are not changed.
 

@@ -26,6 +26,7 @@ The client loads text when it starts, so a change shows after the game is restar
 from __future__ import annotations
 
 import base64
+import gzip
 import hashlib
 import json
 import os
@@ -39,6 +40,7 @@ import time
 import traceback
 import urllib.parse
 import urllib.request
+import zlib
 
 from ffbe_crypto import aes_ecb_decrypt, cbc_decrypt, cbc_encrypt, key16
 
@@ -73,6 +75,12 @@ LANGUAGES = {
 }
 # `simplified`: the Traditional Chinese text, converted (OpenCC's Taiwan -> mainland chain, then mainland game terms).
 OPENCC_DIR = HERE / 'content' / 'opencc'
+# Story rows no retail pack translates for this language (scenes Global never ran, town talk in map packs):
+# {story key: {member: {row id: [crc32 of the plain English, Traditional Chinese]}}}. Map rows the retail packs do
+# translate are in it too, so the phone need not download the map art for them.
+STORY_TABLE_FILE = HERE / 'content' / 'story_zh.json.gz'
+STORY_TABLE_ARCHIVE = 'zh'   # the archive language the table is written in
+STORY_TABLE_VERSION = 1      # with the table's size, kept in each pack's journal: an older table means patch again
 TEXT_FILE = re.compile(r'^Ver(\d+)_([A-Za-z0-9]{8})\.dat$')
 VERSIONED = re.compile(r'^Ver(\d+)_(.+)$')
 KANA = re.compile('[ぁ-ゖァ-ヺ]')
@@ -493,12 +501,16 @@ def missing_rows(data: bytes, column: int) -> int:
     return count
 
 
-def localize_sg(data: bytes, column: int, convert=None, fallback=None) -> bytes | None:
+def plain_crc(text: str) -> str:
+    return format(zlib.crc32(_plain(text).encode('utf-8')), '08x')
+
+
+def localize_sg(data: bytes, column: int, convert=None, fallback=None, extra=None) -> bytes | None:
     """Copy the chosen language cell into the first (English) cell of every row that has one.
 
     `fallback` is {row id: cells} from the retail copy of the same member (the archive's pack): a row the device
     has only in English takes the retail translation when both copies have the same English, commands and line
-    breaks aside."""
+    breaks aside. `extra` is {row id: [crc of the plain English, translation]} from the story table, used last."""
     text = data.decode('utf-8')
     out, changed = [], False
     for row in text.splitlines(keepends=True):
@@ -511,6 +523,10 @@ def localize_sg(data: bytes, column: int, convert=None, fallback=None) -> bytes 
                 if retail and len(retail) > column and _plain(retail[0]) == _plain(parts[1]) \
                         and _usable(retail[column], retail[0]):
                     value = retail[column]
+            if not _usable(value, parts[1]) and extra:
+                entry = extra.get(parts[0])
+                if entry and entry[0] == plain_crc(parts[1]):
+                    value = entry[1]
             if _usable(value, parts[1]):
                 parts[1] = convert(value) if convert else value
                 body, changed = '^'.join(parts), True
@@ -531,7 +547,8 @@ def read_sg_members(stream, info=None) -> dict:
     return out
 
 
-def patch_cpk(path: Path, column: int, journal_path: Path, code: str, convert=None, fallback=None) -> bool:
+def patch_cpk(path: Path, column: int, journal_path: Path, code: str, convert=None, fallback=None,
+              extra=None, tag=None) -> bool:
     """Append localized `_sg.txt` members and repoint the TOC. Journals before touching the file."""
     with open(path, 'r+b') as stream:
         info = read_cpk(stream)
@@ -548,7 +565,8 @@ def patch_cpk(path: Path, column: int, journal_path: Path, code: str, convert=No
             offset, length = table.get(row, 'FileOffset'), table.get(row, 'FileSize')
             stream.seek(info['base'] + offset)
             data = crilayla_decompress(stream.read(length))
-            new = localize_sg(data, column, convert, (fallback or {}).get(str(table.get(row, 'FileName'))))
+            name = str(table.get(row, 'FileName'))
+            new = localize_sg(data, column, convert, (fallback or {}).get(name), (extra or {}).get(name))
             if new is None:
                 continue
             start = size + len(blob)
@@ -564,7 +582,7 @@ def patch_cpk(path: Path, column: int, journal_path: Path, code: str, convert=No
         if len(new_toc) != len(info['toc_stored']):
             raise ValueError('TOC size changed.')
         _write_json(journal_path, {
-            'code': code, 'size': size, 'toc_pos': info['toc_pos'],
+            'code': code, 'table': tag, 'size': size, 'toc_pos': info['toc_pos'],
             'toc': base64.b64encode(info['toc_stored']).decode('ascii'),
             'new_toc': hashlib.sha256(new_toc).hexdigest(), 'done': False})
         stream.seek(size)
@@ -1081,14 +1099,28 @@ class LanguageManager:
         finally:
             pack.unlink(missing_ok=True)
 
+    def story_table(self, code: str) -> dict:
+        if LANGUAGES[code]['archive'] != STORY_TABLE_ARCHIVE or not STORY_TABLE_FILE.is_file():
+            return {}
+        try:
+            with gzip.open(STORY_TABLE_FILE, 'rt', encoding='utf-8') as stream:
+                return json.load(stream)
+        except (OSError, ValueError) as exc:
+            print(f'language: story table unreadable ({exc})', flush=True)
+            return {}
+
     def patch_story(self, code: str, column: int):
         root = self.native / 'common_lang' / 'sd'
         if not root.is_dir():
             return
         convert = converter(code)
         stories = self.index().get('story', {})
-        scan_file = self.work / f'cpk_unchanged_v2_{code}.json'   # packs with nothing to translate
+        table = self.story_table(code)
+        scan_file = self.work / f'cpk_unchanged_v3_{code}.json'   # packs with nothing to translate
+        signature = f'{STORY_TABLE_VERSION}:{STORY_TABLE_FILE.stat().st_size}' if table else 'none'
         scan = _read_json(scan_file) or {}
+        if scan.get('_table') != signature:   # a new table may translate what the old one left
+            scan = {'_table': signature}
         packs = sorted(p for p in root.rglob('*.cpk') if p.is_file())
         todo, downloads = [], {}
         for number, path in enumerate(packs, 1):
@@ -1096,13 +1128,15 @@ class LanguageManager:
             rel = path.relative_to(self.native).as_posix()
             journal_path = self.cpk_journal / (rel + '.json')
             journal = _read_json(journal_path) if journal_path.exists() else None
-            if journal and journal.get('code') == code and cpk_state(path, journal) == 'patched':
+            if journal and journal.get('code') == code and journal.get('table') == signature \
+                    and cpk_state(path, journal) == 'patched':
                 todo.append((rel, path, journal_path, None, True))
                 continue
             if not journal and scan.get(rel) == _stat(path):
                 continue
-            key = self.story_key(rel) if self.STORY_DIRS.match(rel.split('/', 2)[2]) else None
-            if key in stories and not self.story_source(key).is_file():
+            key = self.story_key(rel)
+            if self.STORY_DIRS.match(rel.split('/', 2)[2]) and key in stories \
+                    and not self.story_source(key).is_file():
                 try:
                     with open(path, 'rb') as stream:
                         missing = sum(missing_rows(data, column) for data in read_sg_members(stream).values())
@@ -1125,10 +1159,10 @@ class LanguageManager:
                     restore_cpk(path, journal)
                 journal_path.unlink(missing_ok=True)
             current = _stat(path)
-            source = self.story_source(key) if key else None
-            fallback = _read_json(source) if source and source.is_file() else None
+            source = self.story_source(key)
+            fallback = _read_json(source) if source.is_file() else None
             try:
-                done = patch_cpk(path, column, journal_path, code, convert, fallback)
+                done = patch_cpk(path, column, journal_path, code, convert, fallback, table.get(key), signature)
             except (OSError, ValueError, struct.error, IndexError, UnicodeError) as exc:
                 print(f'language: story pack {rel} skipped ({exc})', flush=True)
                 journal_path.unlink(missing_ok=True)
@@ -1872,8 +1906,9 @@ PAGE = """<!DOCTYPE html>
   <select id="lang"></select>
   <p class="muted">Text, names, battle dialogue and story use the Global client's official translations,
     downloaded once from the public FFBE content archive on archive.org (about 0.9 GB for the first language, story included).
+    In Chinese, story lines Global never translated are machine translated.
     <b>Restart the game right after a change.</b> Text added by this project stays English.<br>
-    遊戲文字、名稱、戰鬥對話與劇情使用國際服官方譯文，首次會從 archive.org 公開存檔下載（第一種語言連同劇情約 0.9 GB）。
+    遊戲文字、名稱、戰鬥對話與劇情使用國際服官方譯文，首次會從 archive.org 公開存檔下載（第一種語言連同劇情約 0.9 GB）。中文版裡國際服沒有翻譯的劇情使用機器翻譯。
     <b>切換後請立即重新啟動遊戲。</b>本專案自行新增的文字仍為英文。</p>
   <div id="progress" style="display:none"><div id="ptext" class="muted"></div><div class="bar"><div id="pbar"></div></div></div>
   <p id="result" class="muted"></p>
@@ -1972,8 +2007,8 @@ SETTINGS_SNIPPET = r"""
     '<h1>Language</h1><div class="sub">遊戲語言</div>' +
     '<div class="sec"><h2>Game text / 遊戲文字</h2><div class="group" id="lg_list"><div class="empty">Loading...</div></div>' +
     '<div class="desc">Names, menus, battle dialogue and story use the Global version\'s official translations. ' +
-    'The first switch downloads about 0.9 GB from the public FFBE archive on archive.org. Text added by FFBE-Forever stays English.<br>' +
-    '名稱、選單、戰鬥對話與劇情使用國際服官方譯文。第一次切換會從 archive.org 公開存檔下載約 0.9 GB。FFBE-Forever 新增的文字仍為英文。</div></div>' +
+    'The first switch downloads about 0.9 GB from the public FFBE archive on archive.org. In Chinese, story lines Global never translated are machine translated. Text added by FFBE-Forever stays English.<br>' +
+    '名稱、選單、戰鬥對話與劇情使用國際服官方譯文。第一次切換會從 archive.org 公開存檔下載約 0.9 GB。中文版裡國際服沒有翻譯的劇情使用機器翻譯。FFBE-Forever 新增的文字仍為英文。</div></div>' +
     '<div class="sec" id="lg_prog" style="display:none"><h2>Progress / 進度</h2><div class="box">' +
     '<div class="t" id="lg_ptext"></div><div class="m" id="lg_pitem"></div><div class="lg-bar"><div id="lg_pbar"></div></div></div></div>' +
     '<div class="sec"><div class="group">' +

@@ -19,6 +19,7 @@ on:
       - source/server/client_manifest.py
       - source/server/content/language_archive_index.json
       - source/server/content/language_ui.json
+      - source/server/content/story_zh.json.gz
       - source/server/content/opencc/**
       - scripts/build_language_apk.py
       - .github/workflows/build-language-apk.yml

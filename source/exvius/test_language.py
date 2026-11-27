@@ -274,6 +274,49 @@ class ManagerTests(unittest.TestCase):
         self.manager().run('en')
         self.assertEqual(members_of(self.native / 'common_lang/sd/event/77/Ver1_777.cpk')['777_event_text_sg.txt'], device)
 
+    def test_story_table_fills_rows_no_retail_pack_has(self):
+        # build-9 phones: event packs patched without the table, map packs recorded as unchanged (old scan file).
+        event = ('600^<name=1>Hello<br>there.<wait=40>^^^^^^^^\n'
+                 '601^Changed line^^^^^^^^\n').encode('utf-8')
+        town = '700^Nice weather.^^^^^^^^\n'.encode('utf-8')
+        retail = '600^<name=1>Hello there.<wait=40>^^^^^^^^\n'.encode('utf-8')   # Global never translated it
+        self.write('common_lang/sd/event/78/Ver1_780.cpk', cpk([('780_event_text_sg.txt', event)]))
+        self.write('common_lang/sd/map/78/Ver1_781.cpk', cpk([('781_map_text_sg.txt', town)]))
+        self.archive['common_lang/sd/event/78/Ver9_780.cpk'] = cpk([('780_event_text_sg.txt', retail)])
+        self.index['story'] = {'event/78/780.cpk': ['event/78/Ver9_780.cpk',
+                                                    len(self.archive['common_lang/sd/event/78/Ver9_780.cpk'])]}
+        table = {'event/78/780.cpk': {'780_event_text_sg.txt': {
+                     '600': [language.plain_crc('<name=1>Hello there.<br>'), '<name=1>你好。<wait=40>'],
+                     '601': [language.plain_crc('Original line'), '原本的台詞']}},
+                 'map/78/781.cpk': {'781_map_text_sg.txt': {'700': [language.plain_crc('Nice weather.'), '天氣真好。']}}}
+        path = Path(self.folder.name) / 'story_zh.json.gz'
+        with unittest.mock.patch.object(language, 'STORY_TABLE_FILE', path):
+            self.manager().run('zh-Hant')            # no table yet: nothing to translate
+            journal_file = self.work / 'lang' / 'cpk' / 'common_lang/sd/event/78/Ver1_780.cpk.json'
+            self.assertFalse(journal_file.exists())
+            import gzip
+            with gzip.open(path, 'wt', encoding='utf-8') as stream:
+                json.dump(table, stream)
+            manager = self.manager()
+            manager.run('zh-Hant')
+            rows = members_of(self.native / 'common_lang/sd/event/78/Ver1_780.cpk')['780_event_text_sg.txt'].decode('utf-8')
+            self.assertIn('600^<name=1>你好。<wait=40>^', rows)
+            self.assertIn('601^Changed line^', rows)        # the English it was translated from differs: kept
+            town_rows = members_of(self.native / 'common_lang/sd/map/78/Ver1_781.cpk')['781_map_text_sg.txt']
+            self.assertIn('700^天氣真好。^', town_rows.decode('utf-8'))
+            # a pack patched by an older build (journal without the table version) is patched again
+            journal = json.loads(journal_file.read_text(encoding='utf-8'))
+            journal.pop('table')
+            journal_file.write_text(json.dumps(journal), encoding='utf-8')
+            self.manager().run('zh-Hans')
+            rows = members_of(self.native / 'common_lang/sd/event/78/Ver1_780.cpk')['780_event_text_sg.txt'].decode('utf-8')
+            self.assertIn('600^<name=1>你好。<wait=40>^', rows)
+            self.assertIn('天气真好', members_of(self.native / 'common_lang/sd/map/78/Ver1_781.cpk')
+                          ['781_map_text_sg.txt'].decode('utf-8'))
+            self.manager().run('en')
+            self.assertEqual(members_of(self.native / 'common_lang/sd/event/78/Ver1_780.cpk')['780_event_text_sg.txt'], event)
+            self.assertEqual(members_of(self.native / 'common_lang/sd/map/78/Ver1_781.cpk')['781_map_text_sg.txt'], town)
+
     def test_downloads_run_together_and_failures_are_counted(self):
         manager = self.manager()
         calls = []

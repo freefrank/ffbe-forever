@@ -43,7 +43,7 @@ No root, ADB, or computer is required to configure your experience:
 
 ### 5. Game Language Option
 * Switch the game to any language of the original Global client (繁體中文, 한국어, Français, Deutsch, Español, ภาษาไทย, Bahasa Indonesia, plus 简体中文 converted from 繁體中文) from the app's System settings (**Language / 語言**), or the dashboard's **Game Language** card.
-* The official translations are downloaded once (about 0.9 GB, story included) from the public end-of-service archive on archive.org. With 繁體中文, announcements, mail, banner names and the app's settings pages are translated too. English is restored exactly. See [docs/LANGUAGES.md](docs/LANGUAGES.md) ([简体中文](docs/LANGUAGES.zh-CN.md)).
+* The official translations are downloaded once (about 0.9 GB, story included) from the public end-of-service archive on archive.org. With 繁體中文 and 简体中文, announcements, mail, banner names and the app's settings pages are translated too, and story lines Global never translated (scenes it never ran, town talk) come from a bundled table: official Chinese where it exists, machine translation otherwise. English is restored exactly. See [docs/LANGUAGES.md](docs/LANGUAGES.md) ([简体中文](docs/LANGUAGES.zh-CN.md)).
 
 ### 6. Modern Hardware & Android 16 Support
 * **64-bit Native Execution**: Runs smoothly on modern 64-bit devices (Snapdragon 8 Gen 2/3/4, Google Tensor, etc.).
